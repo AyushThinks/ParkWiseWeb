@@ -18,25 +18,31 @@
         <small>Smart Parking</small>
     </div>
 </div>
-<nav>
+<nav id="sidebarNav">
     <button class="nav-item active" data-page="dashboard">
     <span>⌂</span> Dashboard</button>
-    <button class="nav-item" data-page="vehicles">
-    <span>▣</span> Vehicles</button>
-    <button class="nav-item" data-page="slots">
-    <span>▤</span> Parking Slots</button>
-    <button class="nav-item" data-page="sessions">
-    <span>⇄</span> Entry / Exit</button>
-    <button class="nav-item" data-page="bookings">
+    <button class="nav-item" data-page="payments" data-roles="MANAGER,ADMIN">
+    <span>₹</span> Payments <em class="nav-badge" id="pendingPaymentsBadge" style="display:none">0</em></button>
+    <button class="nav-item" data-page="bookings" data-roles="ATTENDANT,MANAGER,ADMIN">
     <span>▦</span> Bookings</button>
-    <button class="nav-item" data-page="reports">
+    <button class="nav-item" data-page="sessions" data-roles="ATTENDANT,MANAGER,ADMIN">
+    <span>⇄</span> Entry / Exit</button>
+    <button class="nav-item" data-page="slots" data-roles="ATTENDANT,MANAGER,ADMIN">
+    <span>▤</span> Parking Slots</button>
+    <button class="nav-item" data-page="vehicles" data-roles="ATTENDANT,MANAGER,ADMIN">
+    <span>▣</span> Vehicles</button>
+    <button class="nav-item" data-page="users" data-roles="ADMIN">
+    <span>◯</span> Users & Roles</button>
+    <button class="nav-item" data-page="pricing" data-roles="ADMIN">
+    <span>◇</span> Pricing</button>
+    <button class="nav-item" data-page="reports" data-roles="MANAGER,ADMIN">
     <span>▥</span> Reports</button>
 </nav>
 <div class="sidebar-bottom">
 <div class="side-note">
 <div class="note-icon">✦</div>
 <b>Smarter parking,<br>simpler days.</b>
-<small>ParkWise facility manager</small>
+<small id="sidebarRoleNote">ParkWise operations portal</small>
 </div>
 <button class="nav-item" id="themeToggle">
 <span>◐</span> Toggle theme</button>
@@ -55,15 +61,15 @@
 <span class="top-label">Facility online</span>
 <div class="avatar" id="adminAvatar">A</div>
 <div class="profile">
-<b id="adminName">Administrator</b>
-<small>ParkWise Admin</small>
+<b id="adminName">Staff User</b>
+<small id="adminRoleLabel">ParkWise Operations</small>
 </div>
 </div>
 </header>
 <section class="page-wrap">
 <div class="welcome">
 <div>
-    <div class="eyebrow">FACILITY OVERVIEW</div>
+    <div class="eyebrow" id="pageEyebrow">FACILITY OVERVIEW</div>
     <h1 id="pageTitle">Welcome to ParkWise <span>✦</span>
 </h1>
 <p id="pageSubtitle">Here's your parking facility at a glance.</p>

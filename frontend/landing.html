@@ -393,8 +393,8 @@
             <button class="theme-btn" id="themeToggle" title="Toggle theme">🌙</button>
             <a href="/login.html" class="btn-outline" id="navSignIn">Sign In</a>
             <a href="/signup.html" class="btn-primary" id="navSignUp">Create Account</a>
-            <!-- <a href="#" class="btn-primary" id="navDashboard" style="display:none">Dashboard →</a>
-            <button class="btn-outline" id="navSignOut" style="display:none; color:#ef6377; border-color:#ef637744">Sign Out</button> -->
+            <a href="#" class="btn-primary" id="navDashboard" style="display:none">Dashboard →</a>
+            <button class="btn-outline" id="navSignOut" style="display:none; color:#ef6377; border-color:#ef637744">Sign Out</button>
         </div>
     </nav>
 
@@ -439,18 +439,18 @@
                     <a href="/signup.html" class="btn-primary" style="text-align: center;">Customer Sign Up / Login</a>
                 </div>
 
-                <!-- Admin Portal -->
+                <!-- Operations & Admin Portal -->
                 <div class="portal-card admin">
                     <div class="portal-icon">🏢</div>
-                    <h3>Facility Admin Portal</h3>
-                    <p>Complete control for parking facility operators. Monitor real-time occupancy, manage slots, check-in vehicles, and calculate parking fees.</p>
+                    <h3>Operations & Admin Portal</h3>
+                    <p>Role-tailored workspace for Parking Attendants, Parking Managers, and Administrators to run daily operations and verify payments.</p>
                     <ul class="portal-features">
-                        <li><span>✓</span> Real-time facility occupancy metrics</li>
-                        <li><span>✓</span> Vehicle registration and slot management</li>
-                        <li><span>✓</span> Fast entry & exit check-in operations</li>
-                        <li><span>✓</span> Automated fee calculation & CSV reports</li>
+                        <li><span>✓</span> Attendant: Check-in/out & verify vehicle arrivals</li>
+                        <li><span>✓</span> Manager: Verify payments & lock paid slots</li>
+                        <li><span>✓</span> Admin: Users/roles, pricing & payment reports</li>
+                        <li><span>✓</span> Automated fee calculation & CSV exports</li>
                     </ul>
-                    <a href="/login.html" class="btn-outline" style="text-align: center;">Administrator Login</a>
+                    <a href="/login.html" class="btn-outline" style="text-align: center;">Staff / Admin Sign In</a>
                 </div>
             </div>
         </section>
@@ -508,7 +508,7 @@
         if (token && userStr) {
             try {
                 const user = JSON.parse(userStr);
-                const target = user.role === 'ADMIN' ? '/index.html' : '/customer';
+                const target = user.role === 'CUSTOMER' ? '/customer' : '/index.html';
                 const dash = document.getElementById('navDashboard');
                 const signout = document.getElementById('navSignOut');
                 if (dash && signout) {

@@ -1,226 +1,158 @@
 # ParkWise — Smart Parking Management System
 
-ParkWise is a modern, database-driven parking management application built with **FastAPI**, **SQLAlchemy**, and a responsive HTML/CSS/JavaScript interface.
+ParkWise is a role-based, database-driven smart parking management application built with **FastAPI**, **SQLAlchemy**, and a clean responsive HTML/CSS/JavaScript interface.
 
-ParkWise features a **Dual Portal Architecture**:
-- 🏢 **Admin Portal**: For parking facility operators to manage parking slots, registered vehicles, monitor live entry/exit sessions, perform check-ins/check-outs, calculate hourly parking fees, and export reports.
-- 🚗 **Customer Portal**: For vehicle owners to view real-time slot availability (Cars & Bikes), reserve parking slots in advance with backend double-booking prevention, manage active reservations, and update their profile.
-- 🛡️ **Authentication & Authorization**: Secure JWT tokens with Bcrypt password hashing, automated role-based routing (ADMIN vs. CUSTOMER), and server-verified access control.
+## Key Features
+
+- **4 Genuine Stakeholder Roles**:
+  - **Customer**: Browse live & time-window slot availability, pay first with auto-filled phone number, track booking/payment status, cancel pending/upcoming bookings, manage profile & password.
+  - **Parking Attendant (Staff)**: Register walk-in vehicles, check vehicles in/out, mark slots occupied/available, and verify on-ground arrival for confirmed paid bookings.
+  - **Parking Manager**: Verify incoming payments, approve/confirm paid bookings to lock slots, reject failed payments to auto-release slots, manage daily operations and slot availability/maintenance.
+  - **Admin**: Full system control—manage users & roles, configure hourly pricing rates, full slot/vehicle CRUD, payment reports, revenue analytics, and CSV exports.
+- **Pay-First Booking Flow**:
+  1. Customer selects an available slot and pays first (UPI / Card / NetBanking / Wallet with transaction reference).
+  2. Booking moves to **Payment Verification Pending** and holds the slot temporarily.
+  3. Manager or Admin reviews the payment and approves/confirms it.
+  4. Once approved, the slot is officially **Confirmed & Locked** for the customer.
+  5. If payment is rejected/failed, the slot is **automatically released** for others to book.
+- **Strict Double-Booking Prevention**: Overlapping bookings are blocked whenever a slot is occupied, under maintenance, reserved (`confirmed`/`checked_in`), or pending payment verification (`payment_verification_pending`).
+- **Auto-Filled Customer Phone**: Saved mobile numbers on customer profiles automatically pre-fill during booking (both in the UI and backend fallback).
+- **Dynamic Hourly Pricing**: Admins manage rates per vehicle type (`car`, `bike`, `suv`, `other`), applied live to booking estimates and walk-in/overstay checkouts.
 
 ---
 
-## Architecture & Project Structure
+## Project Structure
 
 ```text
-ParkWise/
+ParkWise_Complete/
 ├── app/
 │   ├── __init__.py
-│   ├── auth.py             # JWT token generation, Bcrypt hashing & FastAPI dependencies
-│   ├── database.py         # SQLAlchemy engine, session maker & automated schema migrations
-│   ├── main.py             # FastAPI app, route protection, CORS & frontend page routing
-│   ├── models.py           # SQLAlchemy models (User, ParkingSlot, Vehicle, ParkingSession, Booking)
-│   ├── routes/
-│   │   ├── __init__.py
-│   │   ├── auth_routes.py  # Public registration, login, logout, and current-user endpoints
-│   │   └── customer_routes.py # Customer dashboard, slots, bookings, cancellation & profile
-│   ├── schemas.py          # Pydantic schemas with strict input and format validation
-│   └── seed_admin.py       # CLI utility to seed an initial Administrator account
+│   ├── auth.py              # JWT auth, bcrypt hashing, UTC helpers & 4-role RBAC dependencies
+│   ├── database.py          # SQLAlchemy engine, session maker, migrations & default pricing
+│   ├── main.py              # FastAPI app, role-scoped API routes & HTML routing
+│   ├── models.py            # SQLAlchemy models (User, PricingRate, ParkingSlot, Vehicle, Booking, ParkingSession)
+│   ├── services.py          # Shared slot availability, double-booking guard, fee & serialization logic
+│   ├── schemas.py           # Pydantic v2 schemas with unified validators
+│   ├── seed_admin.py        # Seed demo Admin, Manager, and Attendant accounts + default pricing
+│   └── routes/
+│       ├── __init__.py
+│       ├── auth_routes.py   # /api/auth register, login, logout, me
+│       └── customer_routes.py # /api/customer dashboard, slots, pay-first bookings, profile
 ├── docs/
 │   └── PROJECT_REQUIREMENTS.md
 ├── frontend/
-│   ├── app.js              # Admin Dashboard controller (protected by role guard)
-│   ├── customer.html       # Customer Portal single-page application
-│   ├── index.html          # Admin Portal management dashboard
-│   ├── landing.html        # Public visitor landing page with portal navigation
-│   ├── login.html          # Authentication login page with role redirection
-│   ├── signup.html         # Public customer registration page with real-time validation
-│   └── styles.css          # ParkWise design system stylesheet (variables, components, dark mode)
-├── .env.example            # Environment variables template
+│   ├── app.js               # Role-aware operations workspace (Attendant, Manager, Admin)
+│   ├── customer.html        # Customer Portal SPA
+│   ├── index.html           # Shared Operations & Admin Portal shell
+│   ├── landing.html         # Public landing page
+│   ├── login.html           # Sign in page with 4-role redirect
+│   ├── signup.html          # Public customer signup page
+│   └── styles.css           # ParkWise design system (light + dark mode)
+├── .env.example
 ├── .gitignore
-├── Procfile                # Production process command for Render / Railway
-├── requirements.txt        # Python package dependencies
-├── test_auth_and_portals.py# Automated test suite (100% test coverage)
+├── Procfile
+├── requirements.txt
+├── test_auth_and_portals.py # Automated test suite (isolated temp DB)
 └── README.md
 ```
 
 ---
 
-## User Roles & Portal Flow
+## Demo Accounts (Seeded via `app.seed_admin`)
 
-| Role | Creation | Access / Portal | Capabilities |
+| Role | Email | Password | Portal |
 |---|---|---|---|
-| **CUSTOMER** | Public `/signup.html` registration | Redirected to `/customer` | View live slot availability, filter Car/Bike slots, reserve slots in advance, view and cancel own upcoming bookings, update profile and change password. |
-| **ADMIN** | Created via `python -m app.seed_admin` or direct database setup | Redirected to `/admin` (`/index.html`) | Full facility management: add/edit/delete slots, register vehicles, check-in & check-out vehicles, monitor facility revenue & occupancy, view all sessions and reservations, export CSV reports. |
+| **Admin** | `admin@parkwise.com` | `Admin@123` | `/index.html` (Full control) |
+| **Parking Manager** | `manager@parkwise.com` | `Manager@123` | `/index.html` (Payments & ops) |
+| **Parking Attendant** | `attendant@parkwise.com` | `Attendant@123` | `/index.html` (Entry/exit & arrivals) |
+| **Customer** | Register at `/signup.html` | Your chosen password | `/customer` |
 
-> **Security Note:** Public sign-up strictly creates accounts with the `CUSTOMER` role. The server ignores any client-supplied role values. Admin endpoints verify server-side credentials and reject customer access with `403 Forbidden`.
+> **Security Note:** Public `/signup.html` always creates `CUSTOMER` accounts. Only Admins can create staff accounts or change user roles. Change default demo passwords before deploying to production.
 
 ---
 
 ## Local Setup & Quick Start
 
-### 1. Prerequisites
-- Python 3.10+ (tested with Python 3.10 – 3.13)
-- PowerShell, Bash, or terminal of your choice
-
-### 2. Clone and Setup Environment
-
 ```powershell
-# Navigate into project directory
 cd ParkWise_Complete
 
-# Create a virtual environment
+# Create & activate virtual environment
 python -m venv .venv
-
-# Activate virtual environment
-# Windows PowerShell:
 .venv\Scripts\Activate.ps1
-# Windows Command Prompt:
-.venv\Scripts\activate.bat
-# Linux / macOS:
-source .venv/bin/activate
 
 # Install dependencies
 pip install -r requirements.txt
+
+# Seed Admin, Manager, and Attendant accounts + default pricing rates
+python -m app.seed_admin
+
+# Start server
+uvicorn app.main:app --reload --host 127.0.0.1 --port 8000
 ```
 
-### 3. Environment Variables (Optional for SQLite)
+- **Landing Page:** http://127.0.0.1:8000/
+- **Customer Portal:** http://127.0.0.1:8000/customer
+- **Staff / Manager / Admin Workspace:** http://127.0.0.1:8000/index.html
+- **Login:** http://127.0.0.1:8000/login
+- **Sign Up:** http://127.0.0.1:8000/signup
+- **Swagger API Docs:** http://127.0.0.1:8000/docs
 
-By default, SQLite is used (`parkwise.db`). No configuration is required.
-To customize secrets or use PostgreSQL, copy `.env.example` to `.env`:
+---
+
+## Environment Variables
+
+Copy `.env.example` to `.env` for PostgreSQL or production secrets:
 
 ```ini
 DATABASE_URL=sqlite:///./parkwise.db
 JWT_SECRET=your-secure-jwt-secret-key-change-in-production
 ```
 
-### 4. Seed the Initial Administrator
-
-Run the included admin seed script to create the default facility administrator:
-
-```powershell
-python -m app.seed_admin
-```
-
-Default Admin Credentials:
-- **Email:** `admin@parkwise.com`
-- **Password:** `Admin@123`
-*(Change this password in production or upon first login)*
-
-### 5. Start the Server
-
-```powershell
-uvicorn app.main:app --reload --host 127.0.0.1 --port 8000
-```
-
-- **Visitor Landing Page:** [http://127.0.0.1:8000/](http://127.0.0.1:8000/)
-- **Customer Portal:** [http://127.0.0.1:8000/customer](http://127.0.0.1:8000/customer)
-- **Admin Portal:** [http://127.0.0.1:8000/admin](http://127.0.0.1:8000/admin)
-- **Login Page:** [http://127.0.0.1:8000/login](http://127.0.0.1:8000/login)
-- **Sign Up Page:** [http://127.0.0.1:8000/signup](http://127.0.0.1:8000/signup)
-- **Interactive Swagger Docs:** [http://127.0.0.1:8000/docs](http://127.0.0.1:8000/docs)
+`app/database.py` automatically maps `postgres://` and `postgresql://` URLs to `postgresql+psycopg://` for Render / Railway deployments.
 
 ---
 
-## Deploying on Render (with PostgreSQL)
+## Automated Tests
 
-Render natively supports Python web services and managed PostgreSQL databases.
-
-### Step 1: Create a PostgreSQL Database on Render
-1. Log in to your [Render Dashboard](https://dashboard.render.com/).
-2. Click **New +** and select **PostgreSQL**.
-3. Set the name to `parkwise-db` and click **Create Database**.
-4. Once provisioned, copy the **Internal Database URL** (or **External Database URL** if deploying externally).
-
-### Step 2: Create a Web Service on Render
-1. Click **New +** and select **Web Service**.
-2. Connect your Git repository containing the ParkWise code.
-3. Configure the service:
-   - **Name:** `parkwise`
-   - **Environment:** `Python 3`
-   - **Build Command:** `pip install -r requirements.txt`
-   - **Start Command:** `uvicorn app.main:app --host 0.0.0.0 --port $PORT`
-4. In the **Environment Variables** section, add:
-   - `DATABASE_URL`: Paste the PostgreSQL URL copied from Step 1.
-     *(Render URLs like `postgres://...` are automatically mapped to `postgresql+psycopg://` by `app/database.py`).*
-   - `JWT_SECRET`: A secure random string (e.g. 64-character hexadecimal or random token).
-5. Click **Create Web Service**.
-
-### Step 3: Seed Admin on Render
-After the initial deployment finishes:
-1. Go to the **Shell** tab of your Render web service.
-2. Run:
-   ```bash
-   python -m app.seed_admin
-   ```
-3. Your Administrator account is now seeded in PostgreSQL.
-
----
-
-## Automated Database Schema Migrations
-
-When running against an existing SQLite or PostgreSQL database:
-- `app/database.py` includes `run_migrations()` which automatically inspects existing tables.
-- If existing `vehicles` or `bookings` tables lack the new `user_id` foreign key column, `ALTER TABLE` is executed safely without data loss.
-- Database records from earlier versions of ParkWise remain fully preserved.
-
----
-
-## Running Automated Tests
-
-A comprehensive test suite is included in `test_auth_and_portals.py`:
+Run the full test suite (uses an isolated temporary SQLite DB so your `parkwise.db` is never touched):
 
 ```powershell
 python test_auth_and_portals.py
 ```
 
-### Test Coverage Highlights:
-- ✅ Public health check and static HTML page routing
-- ✅ Customer registration with strict email, phone, and password complexity validation
-- ✅ Duplicate email rejection (`409 Conflict`)
-- ✅ Customer and Admin authentication with secure password verification
-- ✅ Wrong password and unknown email rejection (`401 Unauthorized`)
-- ✅ Role-Based Access Control: Customers attempting admin endpoints receive `403 Forbidden`
-- ✅ Customer slot availability browsing (read-only)
-- ✅ Customer booking creation and backend time-conflict / double-booking prevention (`409 Conflict`)
-- ✅ IDOR Protection: Customers cannot view or cancel other customers' bookings
-- ✅ Customer cancellation of own upcoming bookings
-- ✅ Profile name & phone update, and secure password changing
-- ✅ Preserved Admin parking check-in, check-out, fee computation, and session management
+Covers all 4 roles, RBAC restrictions, auto-filled phone numbers, strict double-booking prevention (including occupied, maintenance, pending, and confirmed slots), pay-first approval/rejection auto-release flow, arrival verification, checkout pricing, IDOR protection, user/role management, and pricing configuration.
 
 ---
 
-## API Reference Overview
+## API Endpoint Summary
 
-### Public & Authentication Endpoints
-| Method | Endpoint | Access | Purpose |
-|---|---|---|---|
-| `GET` | `/api/health` | Public | System status check |
-| `POST` | `/api/auth/register` | Public | Register new customer account |
-| `POST` | `/api/auth/login` | Public | Authenticate user & issue JWT |
-| `POST` | `/api/auth/logout` | Authenticated | Clear session cookie |
-| `GET` | `/api/auth/me` | Authenticated | Get current authenticated user profile |
+### Public & Auth
+- `GET /api/health`
+- `GET /api/pricing`
+- `GET /api/slots`
+- `POST /api/auth/register`, `POST /api/auth/login`, `POST /api/auth/logout`, `GET /api/auth/me`
 
-### Customer Portal Endpoints (`require_customer`)
-| Method | Endpoint | Access | Purpose |
-|---|---|---|---|
-| `GET` | `/api/customer/dashboard` | Customer | Available slots breakdown, upcoming bookings |
-| `GET` | `/api/customer/slots` | Customer | Filter & search available slots (read-only) |
-| `GET` | `/api/customer/bookings` | Customer | View customer's own booking history |
-| `POST` | `/api/customer/bookings` | Customer | Create advance parking reservation |
-| `POST` | `/api/customer/bookings/{id}/cancel` | Customer | Cancel customer's own upcoming booking |
-| `GET` | `/api/customer/profile` | Customer | Get customer profile details |
-| `PATCH` | `/api/customer/profile` | Customer | Update customer full name and phone |
-| `POST` | `/api/customer/change-password` | Customer | Verify current password and set new password |
+### Customer (`CUSTOMER`)
+- `GET /api/customer/dashboard`
+- `GET /api/customer/slots` (supports optional `start_time` & `end_time` window filtering)
+- `GET /api/customer/bookings`, `POST /api/customer/bookings`, `POST /api/customer/bookings/{id}/cancel`
+- `GET /api/customer/profile`, `PATCH /api/customer/profile`, `POST /api/customer/change-password`
 
-### Admin Endpoints (`require_admin`)
-| Method | Endpoint | Access | Purpose |
-|---|---|---|---|
-| `GET` | `/api/dashboard` | Admin | Complete facility metrics, revenue, and occupancy |
-| `GET`, `POST` | `/api/slots` | Admin | List and add parking slots |
-| `PATCH`, `DELETE` | `/api/slots/{id}` | Admin | Edit or delete a parking slot |
-| `GET`, `POST` | `/api/vehicles` | Admin | List and register vehicles |
-| `PATCH`, `DELETE` | `/api/vehicles/{id}` | Admin | Edit or delete a registered vehicle |
-| `POST` | `/api/check-in` | Admin | Vehicle entry check-in |
-| `POST` | `/api/check-out/{id}` | Admin | Vehicle exit check-out and fee calculation |
-| `GET` | `/api/sessions` | Admin | Parking sessions entry/exit history |
-| `GET`, `POST` | `/api/bookings` | Admin | View and create facility reservations |
+### Staff Operations (`ATTENDANT`, `MANAGER`, `ADMIN`)
+- `GET /api/dashboard`
+- `GET /api/vehicles`, `POST /api/vehicles`
+- `PATCH /api/slots/{id}/status` (mark available/occupied; `maintenance` requires Manager/Admin)
+- `GET /api/sessions`, `POST /api/check-in`, `POST /api/check-out/{id}`
+- `GET /api/bookings`, `POST /api/bookings/{id}/arrive`
+
+### Manager & Admin (`MANAGER`, `ADMIN`)
+- `POST /api/slots`, `PATCH /api/slots/{id}`
+- `PATCH /api/vehicles/{id}`
+- `POST /api/bookings`, `POST /api/bookings/{id}/cancel`, `DELETE /api/bookings/{id}`
+- `GET /api/payments`, `POST /api/bookings/{id}/approve-payment`, `POST /api/bookings/{id}/reject-payment`
+
+### Admin Only (`ADMIN`)
+- `DELETE /api/slots/{id}`, `DELETE /api/vehicles/{id}`
+- `GET /api/admin/users`, `POST /api/admin/users`, `PATCH /api/admin/users/{id}/role`, `DELETE /api/admin/users/{id}`
+- `PUT /api/admin/pricing/{vehicle_type}`
+- `GET /api/admin/reports/payments`

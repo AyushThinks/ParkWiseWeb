@@ -543,6 +543,27 @@ select {
     color:#df5268
 }
 
+.pill.amber {
+    background:#fff7e6;
+    color:#b77a12
+}
+
+.pill.blue {
+    background:#e8effa;
+    color:#2b6bcb
+}
+
+.nav-badge {
+    margin-left:auto;
+    background:#ef6377;
+    color:#fff;
+    font-size:10px;
+    font-weight:800;
+    padding:2px 7px;
+    border-radius:12px;
+    line-height:1.3
+}
+
 .quick-grid {
     display:grid;
     grid-template-columns:1fr 1fr;
@@ -634,6 +655,17 @@ select {
     color:#b77a12
 }
 
+.slot.pending {
+    background:#fff5e0;
+    color:#b45309;
+    border:1px dashed #f59e0b
+}
+
+.slot.maintenance {
+    background:#eceef5;
+    color:#646982
+}
+
 .slot:hover {
     outline:2px solid var(--primary)
 }
@@ -710,7 +742,28 @@ select {
     border-radius:7px;
     padding:6px 8px;
     cursor:pointer;
-    font-size:10px
+    font-size:10px;
+    font-weight:700
+}
+
+.table-actions button.approve {
+    background:#e5f8ee;
+    color:#13975d
+}
+
+.table-actions button.reject {
+    background:#fff0f2;
+    color:#df5268
+}
+
+.table-actions button.warn {
+    background:#fff7e6;
+    color:#b77a12
+}
+
+.table-actions button:disabled {
+    opacity:.55;
+    cursor:not-allowed
 }
 
 .search-input {
@@ -884,6 +937,57 @@ body.dark .slot.occupied {
 }
 
 body.dark .slot.reserved {
+    background:#49371b;
+    color:#fcd38d
+}
+
+body.dark .slot.pending {
+    background:#473114;
+    color:#fdba74;
+    border:1px dashed #f59e0b
+}
+
+body.dark .slot.maintenance {
+    background:#2c3048;
+    color:#9ca3af
+}
+
+body.dark .pill.green {
+    background:#173c31;
+    color:#6ee7a8
+}
+
+body.dark .pill.red {
+    background:#3d1c24;
+    color:#fca5b0
+}
+
+body.dark .pill.amber {
+    background:#49371b;
+    color:#fcd38d
+}
+
+body.dark .pill.blue {
+    background:#1c2a4a;
+    color:#93b8f8
+}
+
+body.dark .table-actions button {
+    background:#302b55;
+    color:#c4b5fd
+}
+
+body.dark .table-actions button.approve {
+    background:#173c31;
+    color:#6ee7a8
+}
+
+body.dark .table-actions button.reject {
+    background:#3d1c24;
+    color:#fca5b0
+}
+
+body.dark .table-actions button.warn {
     background:#49371b;
     color:#fcd38d
 }

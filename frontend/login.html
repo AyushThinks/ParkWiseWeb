@@ -856,10 +856,14 @@
                 const data = await response.json();
 
                 if (!response.ok) {
-                    // Show API error message
-                    const errorMessage = data.detail
-                        || data.message
-                        || 'Invalid email or password. Please try again.';
+                    let errorMessage = 'Invalid email or password. Please try again.';
+                    if (typeof data.detail === 'string') {
+                        errorMessage = data.detail;
+                    } else if (Array.isArray(data.detail)) {
+                        errorMessage = data.detail.map(item => item.msg || String(item)).join('; ');
+                    } else if (data.message) {
+                        errorMessage = data.message;
+                    }
                     apiError.textContent = errorMessage;
                     apiError.classList.add('show');
                     return;
@@ -875,14 +879,12 @@
                     localStorage.setItem('user', JSON.stringify(data.user));
                 }
 
-                // Redirect based on role
+                // Redirect based on stakeholder role
                 const role = data.user && data.user.role;
-                if (role === 'ADMIN') {
-                    window.location.href = '/index.html';
-                } else if (role === 'CUSTOMER') {
+                if (role === 'CUSTOMER') {
                     window.location.href = '/customer';
                 } else {
-                    // Default redirect
+                    // ADMIN, MANAGER, and ATTENDANT share the role-aware workspace
                     window.location.href = '/index.html';
                 }
 

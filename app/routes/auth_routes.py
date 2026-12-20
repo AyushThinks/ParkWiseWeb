@@ -5,7 +5,7 @@ from sqlalchemy.orm import Session
 
 from ..auth import create_access_token, get_current_user, hash_password, verify_password
 from ..database import get_db
-from ..models import User
+from ..models import ROLE_CUSTOMER, User
 from ..schemas import UserLogin, UserOut, UserRegister
 
 router = APIRouter(prefix="/api/auth", tags=["Authentication"])
@@ -17,7 +17,7 @@ def register(
     response: Response,
     db: Session = Depends(get_db),
 ):
-    """Register a new customer account."""
+    """Register a new customer account (always assigns CUSTOMER role)."""
     existing = db.query(User).filter(User.email == data.email).first()
     if existing:
         raise HTTPException(
@@ -30,7 +30,7 @@ def register(
         email=data.email,
         phone=data.phone,
         hashed_password=hash_password(data.password),
-        role="CUSTOMER",
+        role=ROLE_CUSTOMER,
     )
     db.add(user)
     db.commit()

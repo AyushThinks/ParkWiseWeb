@@ -1,21 +1,32 @@
-"""Authentication utilities: JWT tokens, password hashing, and FastAPI dependencies."""
+"""Authentication utilities: JWT tokens, password hashing, RBAC, and datetime helpers."""
 
 import os
-import bcrypt
 from datetime import datetime, timedelta, timezone
 
+import bcrypt
 from fastapi import Cookie, Depends, HTTPException, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from jose import JWTError, jwt
 from sqlalchemy.orm import Session
 
 from .database import get_db
-from .models import User
+from .models import (
+    ROLE_ADMIN,
+    ROLE_ATTENDANT,
+    ROLE_CUSTOMER,
+    ROLE_MANAGER,
+    User,
+)
 
 
 # ---------------------------------------------------------------------------
-# Datetime Utilities for Timezone Safety & Compatibility
+# Datetime Utilities (Single Source of Truth)
 # ---------------------------------------------------------------------------
+
+
+def utc_now() -> datetime:
+    """Return current UTC time as a naive datetime."""
+    return datetime.now(timezone.utc).replace(tzinfo=None)
 
 
 def to_utc_naive(dt: datetime | None) -> datetime | None:
@@ -36,6 +47,7 @@ def format_utc_iso(dt: datetime | None) -> str | None:
         iso += "Z"
     return iso
 
+
 # ---------------------------------------------------------------------------
 # Configuration
 # ---------------------------------------------------------------------------
@@ -47,19 +59,20 @@ if not JWT_SECRET:
     JWT_SECRET = _DEFAULT_SECRET
     print(
         "WARNING: JWT_SECRET is not set. "
-        "Using an insecure default – do NOT use this in production!"
+        "Using an insecure default - do NOT use this in production!"
     )
 
 JWT_ALGORITHM = "HS256"
 ACCESS_TOKEN_EXPIRE_MINUTES = 60 * 24  # 24 hours
 
+
 # ---------------------------------------------------------------------------
-# Password hashing
+# Password Hashing
 # ---------------------------------------------------------------------------
 
 
 def verify_password(plain_password: str, hashed_password: str) -> bool:
-    """Return *True* if *plain_password* matches *hashed_password*."""
+    """Return True if plain_password matches hashed_password."""
     try:
         return bcrypt.checkpw(
             plain_password.encode("utf-8"),
@@ -70,17 +83,18 @@ def verify_password(plain_password: str, hashed_password: str) -> bool:
 
 
 def hash_password(password: str) -> str:
-    """Return the bcrypt hash of *password*."""
+    """Return the bcrypt hash of password."""
     salt = bcrypt.gensalt()
     return bcrypt.hashpw(password.encode("utf-8"), salt).decode("utf-8")
 
 
 # ---------------------------------------------------------------------------
-# JWT helpers
+# JWT Helpers
 # ---------------------------------------------------------------------------
 
+
 def create_access_token(data: dict) -> str:
-    """Create a signed JWT containing *data* with an expiration claim."""
+    """Create a signed JWT containing data with an expiration claim."""
     to_encode = data.copy()
     expire = datetime.now(timezone.utc) + timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)
     to_encode.update({"exp": expire})
@@ -88,7 +102,7 @@ def create_access_token(data: dict) -> str:
 
 
 # ---------------------------------------------------------------------------
-# FastAPI dependencies
+# FastAPI Authentication & RBAC Dependencies
 # ---------------------------------------------------------------------------
 
 _bearer_scheme = HTTPBearer(auto_error=False)
@@ -99,13 +113,9 @@ def get_current_user(
     access_token: str | None = Cookie(default=None),
     db: Session = Depends(get_db),
 ) -> User:
-    """Extract and validate the JWT from the Authorization header or cookie.
-
-    Returns the corresponding :class:`User` instance or raises **401**.
-    """
+    """Extract and validate JWT from Authorization header or cookie."""
     token: str | None = None
 
-    # Prefer the Authorization header, fall back to the cookie.
     if credentials and credentials.credentials:
         token = credentials.credentials
     elif access_token:
@@ -120,14 +130,14 @@ def get_current_user(
 
     try:
         payload = jwt.decode(token, JWT_SECRET, algorithms=[JWT_ALGORITHM])
-        user_id: int | None = payload.get("sub")
+        user_id = payload.get("sub")
         if user_id is None:
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="Invalid authentication token.",
                 headers={"WWW-Authenticate": "Bearer"},
             )
-    except JWTError:
+    except (JWTError, ValueError):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid authentication token.",
@@ -145,25 +155,22 @@ def get_current_user(
     return user
 
 
-def require_admin(
-    current_user: User = Depends(get_current_user),
-) -> User:
-    """Dependency that permits only users with the **ADMIN** role."""
-    if current_user.role != "ADMIN":
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Administrator access required.",
-        )
-    return current_user
+def require_roles(*allowed_roles: str):
+    """Build a FastAPI dependency that permits only the specified roles."""
+    allowed_set = set(allowed_roles)
+
+    def _checker(current_user: User = Depends(get_current_user)) -> User:
+        if current_user.role not in allowed_set:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=f"Access restricted. Required role: {', '.join(allowed_roles)}.",
+            )
+        return current_user
+
+    return _checker
 
 
-def require_customer(
-    current_user: User = Depends(get_current_user),
-) -> User:
-    """Dependency that permits only users with the **CUSTOMER** role."""
-    if current_user.role != "CUSTOMER":
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Customer access required.",
-        )
-    return current_user
+require_customer = require_roles(ROLE_CUSTOMER)
+require_staff = require_roles(ROLE_ATTENDANT, ROLE_MANAGER, ROLE_ADMIN)
+require_manager_or_admin = require_roles(ROLE_MANAGER, ROLE_ADMIN)
+require_admin = require_roles(ROLE_ADMIN)

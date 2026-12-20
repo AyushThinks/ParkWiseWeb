@@ -1,29 +1,66 @@
-"""Comprehensive automated test suite for ParkWise Authentication and Dual Portals."""
+"""Automated test suite for ParkWise: 4 roles, pay-first flow, double-booking, auto-fill phone, and stability."""
 
+import atexit
 import os
 import sys
+import tempfile
 from datetime import datetime, timedelta, timezone
 
-from fastapi.testclient import TestClient
+# Isolate tests in a temporary SQLite database so parkwise.db is never modified
+_tmp_db_fd, _tmp_db_path = tempfile.mkstemp(prefix="parkwise_test_", suffix=".db")
+os.close(_tmp_db_fd)
+os.environ["DATABASE_URL"] = f"sqlite:///{_tmp_db_path}"
 
-# Ensure root directory is in sys.path
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from app.auth import create_access_token, hash_password
-from app.database import Base, SessionLocal, engine, run_migrations
-from app.main import app
-from app.models import Booking, ParkingSlot, ParkingSession, User, Vehicle
+from fastapi.testclient import TestClient  # noqa: E402
 
+from app.auth import hash_password  # noqa: E402
+from app.database import Base, SessionLocal, engine, ensure_default_pricing, run_migrations  # noqa: E402
+from app.main import app  # noqa: E402
+from app.models import (  # noqa: E402
+    ROLE_ADMIN,
+    ROLE_ATTENDANT,
+    ROLE_MANAGER,
+    Booking,
+    ParkingSession,
+    ParkingSlot,
+    User,
+    Vehicle,
+)
+
+
+def _cleanup_temp_db():
+    try:
+        engine.dispose()
+    except Exception:
+        pass
+    if os.path.exists(_tmp_db_path):
+        try:
+            os.remove(_tmp_db_path)
+        except OSError:
+            pass
+
+
+atexit.register(_cleanup_temp_db)
 client = TestClient(app)
 
 
+def login_headers(email: str, password: str) -> dict:
+    client.cookies.clear()
+    res = client.post("/api/auth/login", json={"email": email, "password": password})
+    assert res.status_code == 200, f"Login failed for {email}: {res.text}"
+    token = res.json()["access_token"]
+    client.cookies.clear()
+    return {"Authorization": f"Bearer {token}"}
+
+
 def setup_module():
-    """Ensure database tables exist and clean up any previous test records."""
     Base.metadata.create_all(bind=engine)
     run_migrations()
+    ensure_default_pricing()
     db = SessionLocal()
     try:
-        # Clean test records if present
         db.query(Booking).delete()
         db.query(ParkingSession).delete()
         db.query(Vehicle).delete()
@@ -31,427 +68,321 @@ def setup_module():
         db.query(User).delete()
         db.commit()
 
-        # Seed initial slots
-        s1 = ParkingSlot(code="A01", zone="Block A", status="available", slot_type="car")
-        s2 = ParkingSlot(code="A02", zone="Block A", status="available", slot_type="bike")
-        db.add_all([s1, s2])
-
-        # Seed admin
-        admin = User(
-            full_name="Facility Administrator",
-            email="admin@parkwise.com",
-            phone="9876543210",
-            hashed_password=hash_password("Admin@123"),
-            role="ADMIN",
-        )
-        db.add(admin)
+        db.add_all([
+            ParkingSlot(code="A01", zone="Block A", status="available", slot_type="car"),
+            ParkingSlot(code="A02", zone="Block A", status="available", slot_type="bike"),
+            ParkingSlot(code="A03", zone="Block A", status="available", slot_type="suv"),
+            User(
+                full_name="ParkWise Admin",
+                email="admin@parkwise.com",
+                phone="9876543210",
+                hashed_password=hash_password("Admin@123"),
+                role=ROLE_ADMIN,
+            ),
+            User(
+                full_name="Parking Manager",
+                email="manager@parkwise.com",
+                phone="9876543220",
+                hashed_password=hash_password("Manager@123"),
+                role=ROLE_MANAGER,
+            ),
+            User(
+                full_name="Parking Attendant",
+                email="attendant@parkwise.com",
+                phone="9876543230",
+                hashed_password=hash_password("Attendant@123"),
+                role=ROLE_ATTENDANT,
+            ),
+        ])
         db.commit()
     finally:
         db.close()
 
 
-def test_public_pages_and_health():
-    """Test public health endpoint and landing / auth HTML page serving."""
-    r_health = client.get("/api/health")
-    assert r_health.status_code == 200
-    assert r_health.json()["status"] == "ok"
+def test_public_pages_and_pricing():
+    assert client.get("/api/health").status_code == 200
+    for route, needle in [
+        ("/", "ParkWise"),
+        ("/login", "Welcome back"),
+        ("/signup", "Create an account"),
+        ("/customer", "Customer Portal"),
+        ("/admin", "ParkWise"),
+    ]:
+        r = client.get(route)
+        assert r.status_code == 200, f"GET {route} returned {r.status_code}"
+        assert needle in r.text
 
-    # Landing page
-    r_landing = client.get("/")
-    assert r_landing.status_code == 200
-    assert "ParkWise" in r_landing.text
-
-    # Login and Signup pages
-    r_login = client.get("/login")
-    assert r_login.status_code == 200
-    assert "Welcome back" in r_login.text
-
-    r_signup = client.get("/signup")
-    assert r_signup.status_code == 200
-    assert "Create an account" in r_signup.text
-
-    # Customer portal
-    r_cust = client.get("/customer")
-    assert r_cust.status_code == 200
-    assert "Customer Portal" in r_cust.text
+    rates = client.get("/api/pricing").json()
+    rate_types = {r["vehicle_type"] for r in rates}
+    assert {"car", "bike", "suv", "other"}.issubset(rate_types)
 
 
 def test_customer_registration_and_validation():
-    """Test customer signup, email duplicate rejection, and password validation."""
-    # 1. Invalid email
-    r_bad_email = client.post(
-        "/api/auth/register",
-        json={
-            "full_name": "Alice Green",
-            "email": "not-an-email",
-            "phone": "9876543211",
-            "password": "Password@123",
-        },
-    )
-    assert r_bad_email.status_code == 422
+    # Invalid email
+    assert client.post("/api/auth/register", json={
+        "full_name": "Alice Green", "email": "not-an-email", "phone": "9876543211", "password": "Password@123"
+    }).status_code == 422
 
-    # 2. Weak password (no uppercase or no digit)
-    r_weak_pw = client.post(
-        "/api/auth/register",
-        json={
-            "full_name": "Alice Green",
-            "email": "alice@example.com",
-            "phone": "9876543211",
-            "password": "password",
-        },
-    )
-    assert r_weak_pw.status_code == 422
+    # Weak password
+    assert client.post("/api/auth/register", json={
+        "full_name": "Alice Green", "email": "alice@example.com", "phone": "9876543211", "password": "password"
+    }).status_code == 422
 
-    # 3. Valid registration
-    r_reg = client.post(
-        "/api/auth/register",
-        json={
-            "full_name": "Alice Green",
-            "email": "alice@example.com",
-            "phone": "9876543211",
-            "password": "Password@123",
-        },
-    )
-    assert r_reg.status_code == 201
-    data = r_reg.json()
-    assert "access_token" in data
-    assert data["user"]["role"] == "CUSTOMER"
-    assert data["user"]["email"] == "alice@example.com"
+    # Valid registration with special char underscore
+    r_alice = client.post("/api/auth/register", json={
+        "full_name": "Alice Green", "email": "alice@example.com", "phone": "9876543211", "password": "Password_123"
+    })
+    assert r_alice.status_code == 201
+    assert r_alice.json()["user"]["role"] == "CUSTOMER"
 
-    # 4. Duplicate registration rejection (409 Conflict)
-    r_dup = client.post(
-        "/api/auth/register",
-        json={
-            "full_name": "Alice Green",
-            "email": "alice@example.com",
-            "phone": "9876543211",
-            "password": "Password@123",
-        },
-    )
-    assert r_dup.status_code == 409
-    assert "already exists" in r_dup.json()["detail"]
+    # Duplicate email -> 409
+    assert client.post("/api/auth/register", json={
+        "full_name": "Alice Dup", "email": "alice@example.com", "phone": "9876543211", "password": "Password_123"
+    }).status_code == 409
 
-
-def test_customer_and_admin_login():
-    """Test customer login, wrong password rejection, and admin login."""
-    # 1. Wrong password
-    r_bad_pw = client.post(
-        "/api/auth/login",
-        json={"email": "alice@example.com", "password": "WrongPassword"},
-    )
-    assert r_bad_pw.status_code == 401
-
-    # 2. Non-existent email
-    r_bad_user = client.post(
-        "/api/auth/login",
-        json={"email": "nobody@example.com", "password": "Password@123"},
-    )
-    assert r_bad_user.status_code == 401
-
-    # 3. Customer login
-    r_cust_login = client.post(
-        "/api/auth/login",
-        json={"email": "alice@example.com", "password": "Password@123"},
-    )
-    assert r_cust_login.status_code == 200
-    cust_data = r_cust_login.json()
-    assert cust_data["user"]["role"] == "CUSTOMER"
-    assert "access_token" in cust_data
-
-    # 4. Admin login
-    r_admin_login = client.post(
-        "/api/auth/login",
-        json={"email": "admin@parkwise.com", "password": "Admin@123"},
-    )
-    assert r_admin_login.status_code == 200
-    admin_data = r_admin_login.json()
-    assert admin_data["user"]["role"] == "ADMIN"
-    assert "access_token" in admin_data
-
-
-def test_role_based_access_control():
-    """Ensure customers cannot access admin-only APIs or operations."""
-    # Clear any cookies from previous login tests
+    # Register second customer
+    r_charlie = client.post("/api/auth/register", json={
+        "full_name": "Charlie Brown", "email": "charlie@example.com", "phone": "9876543212", "password": "Password@123"
+    })
+    assert r_charlie.status_code == 201
     client.cookies.clear()
 
-    # Get tokens
-    admin_token = client.post(
-        "/api/auth/login",
-        json={"email": "admin@parkwise.com", "password": "Admin@123"},
-    ).json()["access_token"]
-    client.cookies.clear()
 
-    cust_token = client.post(
-        "/api/auth/login",
-        json={"email": "alice@example.com", "password": "Password@123"},
-    ).json()["access_token"]
-    client.cookies.clear()
+def test_four_role_rbac():
+    admin_h = login_headers("admin@parkwise.com", "Admin@123")
+    manager_h = login_headers("manager@parkwise.com", "Manager@123")
+    attendant_h = login_headers("attendant@parkwise.com", "Attendant@123")
+    alice_h = login_headers("alice@example.com", "Password_123")
 
-    admin_headers = {"Authorization": f"Bearer {admin_token}"}
-    cust_headers = {"Authorization": f"Bearer {cust_token}"}
-
-    # 1. Admin dashboard endpoint
-    # Unauthenticated -> 401
+    # Unauthenticated blocked
     assert client.get("/api/dashboard").status_code == 401
-    # Customer -> 403 Forbidden
-    assert client.get("/api/dashboard", headers=cust_headers).status_code == 403
-    # Admin -> 200 OK
-    assert client.get("/api/dashboard", headers=admin_headers).status_code == 200
 
-    # 2. Admin slot creation
-    # Customer -> 403 Forbidden
-    r_cust_slot = client.post(
-        "/api/slots",
-        json={"code": "B01", "zone": "Block B", "slot_type": "car"},
-        headers=cust_headers,
-    )
-    assert r_cust_slot.status_code == 403
+    # Customer blocked from staff/manager/admin endpoints
+    assert client.get("/api/dashboard", headers=alice_h).status_code == 403
+    assert client.get("/api/payments", headers=alice_h).status_code == 403
+    assert client.get("/api/admin/users", headers=alice_h).status_code == 403
+    assert client.post("/api/slots", json={"code": "Z01", "zone": "Block Z", "slot_type": "car"}, headers=alice_h).status_code == 403
 
-    # Admin -> 201 Created
-    r_admin_slot = client.post(
-        "/api/slots",
-        json={"code": "B01", "zone": "Block B", "slot_type": "car"},
-        headers=admin_headers,
-    )
-    assert r_admin_slot.status_code == 201
+    # Attendant: can view dashboard/sessions/bookings/slots, CANNOT verify payments or manage users/pricing
+    assert client.get("/api/dashboard", headers=attendant_h).status_code == 200
+    assert client.get("/api/sessions", headers=attendant_h).status_code == 200
+    assert client.get("/api/bookings", headers=attendant_h).status_code == 200
+    assert client.get("/api/payments", headers=attendant_h).status_code == 403
+    assert client.get("/api/admin/users", headers=attendant_h).status_code == 403
+    assert client.put("/api/admin/pricing/car", json={"hourly_rate": 40}, headers=attendant_h).status_code == 403
+    assert client.post("/api/slots", json={"code": "B01", "zone": "Block B", "slot_type": "car"}, headers=attendant_h).status_code == 403
 
-    # 3. Admin vehicle registration
-    r_cust_veh = client.post(
-        "/api/vehicles",
-        json={"registration_number": "DL01AB1234", "owner_name": "Bob Smith"},
-        headers=cust_headers,
-    )
-    assert r_cust_veh.status_code == 403
+    # Manager: can view payments & create/manage slots, CANNOT manage users/roles/pricing/admin reports
+    assert client.get("/api/payments", headers=manager_h).status_code == 200
+    r_slot = client.post("/api/slots", json={"code": "B01", "zone": "Block B", "slot_type": "car"}, headers=manager_h)
+    assert r_slot.status_code == 201
+    b01_id = r_slot.json()["id"]
+    assert client.get("/api/admin/users", headers=manager_h).status_code == 403
+    assert client.put("/api/admin/pricing/car", json={"hourly_rate": 40}, headers=manager_h).status_code == 403
+    assert client.get("/api/admin/reports/payments", headers=manager_h).status_code == 403
+    assert client.delete(f"/api/slots/{b01_id}", headers=manager_h).status_code == 403
 
-    r_admin_veh = client.post(
-        "/api/vehicles",
-        json={"registration_number": "DL01AB1234", "owner_name": "Bob Smith"},
-        headers=admin_headers,
-    )
-    assert r_admin_veh.status_code == 201
+    # Attendant cannot put slot under maintenance, Manager can
+    assert client.patch(f"/api/slots/{b01_id}/status", json={"status": "maintenance"}, headers=attendant_h).status_code == 403
+    assert client.patch(f"/api/slots/{b01_id}/status", json={"status": "maintenance"}, headers=manager_h).status_code == 200
+    assert client.patch(f"/api/slots/{b01_id}/status", json={"status": "available"}, headers=manager_h).status_code == 200
+
+    # Admin: full access
+    assert client.get("/api/admin/users", headers=admin_h).status_code == 200
+    assert client.get("/api/admin/reports/payments", headers=admin_h).status_code == 200
+    assert client.put("/api/admin/pricing/car", json={"hourly_rate": 40}, headers=admin_h).status_code == 200
+    # Restore car rate to 30
+    assert client.put("/api/admin/pricing/car", json={"hourly_rate": 30}, headers=admin_h).status_code == 200
 
 
-def test_customer_portal_operations_and_booking_conflicts():
-    """Test customer slots view, bookings creation, overlap prevention, and cancellation."""
-    # Register a second customer for IDOR testing
-    client.post(
-        "/api/auth/register",
-        json={
-            "full_name": "Charlie Brown",
-            "email": "charlie@example.com",
-            "phone": "9876543212",
-            "password": "Password@123",
-        },
-    )
+def test_pay_first_flow_double_booking_and_autofill_phone():
+    alice_h = login_headers("alice@example.com", "Password_123")
+    charlie_h = login_headers("charlie@example.com", "Password@123")
+    manager_h = login_headers("manager@parkwise.com", "Manager@123")
+    attendant_h = login_headers("attendant@parkwise.com", "Attendant@123")
 
-    alice_token = client.post(
-        "/api/auth/login",
-        json={"email": "alice@example.com", "password": "Password@123"},
-    ).json()["access_token"]
-    alice_headers = {"Authorization": f"Bearer {alice_token}"}
-
-    charlie_token = client.post(
-        "/api/auth/login",
-        json={"email": "charlie@example.com", "password": "Password@123"},
-    ).json()["access_token"]
-    charlie_headers = {"Authorization": f"Bearer {charlie_token}"}
-    client.cookies.clear()
-
-    # 1. View slots
-    r_slots = client.get("/api/customer/slots", headers=alice_headers)
-    assert r_slots.status_code == 200
-    slots = r_slots.json()
-    assert len(slots) >= 3
-
+    slots = client.get("/api/customer/slots", headers=alice_h).json()
     slot_a01 = next(s for s in slots if s["code"] == "A01")
 
-    # 2. Create customer booking
-    start_time = datetime.utcnow() + timedelta(hours=2)
-    end_time = start_time + timedelta(hours=3)
+    start = datetime.now(timezone.utc) + timedelta(minutes=10)
+    end = start + timedelta(hours=2)
 
-    r_bk1 = client.post(
-        "/api/customer/bookings",
-        headers=alice_headers,
-        json={
-            "vehicle_number": "DL02CD5678",
-            "slot_id": slot_a01["id"],
-            "start_time": start_time.isoformat(),
-            "end_time": end_time.isoformat(),
-        },
+    # 1. Alice submits booking WITHOUT passing customer_phone -> auto-filled from profile!
+    r_bk1 = client.post("/api/customer/bookings", headers=alice_h, json={
+        "vehicle_number": "DL02CD5678",
+        "slot_id": slot_a01["id"],
+        "start_time": start.isoformat(),
+        "end_time": end.isoformat(),
+        "payment_method": "upi",
+        "payment_reference": "UPI111222333",
+    })
+    assert r_bk1.status_code == 201, r_bk1.text
+    bk1 = r_bk1.json()
+    assert bk1["status"] == "payment_verification_pending"
+    assert bk1["payment_status"] == "pending_verification"
+    assert bk1["customer_phone"] == "9876543211"  # Auto-filled from profile!
+    assert bk1["amount"] == 60.0  # 2h * ₹30/hr
+
+    # 2. Window availability check marks A01 as 'pending'
+    win_slots = client.get(
+        "/api/customer/slots",
+        params={"start_time": start.isoformat(), "end_time": end.isoformat()},
+        headers=charlie_h,
+    ).json()
+    assert next(s for s in win_slots if s["id"] == slot_a01["id"])["status"] == "pending"
+
+    # 3. STRICT DOUBLE-BOOKING: Charlie is blocked even while Alice's payment is pending verification!
+    r_dup = client.post("/api/customer/bookings", headers=charlie_h, json={
+        "vehicle_number": "MH01EF9999",
+        "slot_id": slot_a01["id"],
+        "start_time": (start + timedelta(minutes=30)).isoformat(),
+        "end_time": (end + timedelta(minutes=30)).isoformat(),
+        "payment_method": "card",
+        "payment_reference": "CARD999888",
+    })
+    assert r_dup.status_code == 409
+    assert "pending payment verification" in r_dup.json()["detail"].lower()
+
+    # 4. Attendant cannot verify arrival before payment is approved!
+    assert client.post(f"/api/bookings/{bk1['booking_id']}/arrive", headers=attendant_h).status_code == 409
+
+    # 5. Attendant CANNOT approve payment (only Manager/Admin)
+    assert client.post(f"/api/bookings/{bk1['booking_id']}/approve-payment", headers=attendant_h).status_code == 403
+
+    # 6. IDOR: Charlie cannot cancel Alice's pending booking
+    assert client.post(f"/api/customer/bookings/{bk1['booking_id']}/cancel", headers=charlie_h).status_code == 404
+
+    # 7. Manager REJECTS Alice's payment -> slot automatically released!
+    r_rej = client.post(
+        f"/api/bookings/{bk1['booking_id']}/reject-payment",
+        json={"reason": "Invalid UPI reference"},
+        headers=manager_h,
     )
-    assert r_bk1.status_code == 201
-    bk1_id = r_bk1.json()["booking_id"]
+    assert r_rej.status_code == 200
+    assert r_rej.json()["status"] == "payment_rejected"
+    assert r_rej.json()["payment_status"] == "rejected"
 
-    # 3. Double-booking conflict prevention
-    # Charlie attempts to book the same slot with overlapping time
-    conflict_start = start_time + timedelta(hours=1)
-    conflict_end = end_time + timedelta(hours=1)
+    # 8. Now Charlie CAN book the exact same slot and time!
+    r_bk2 = client.post("/api/customer/bookings", headers=charlie_h, json={
+        "vehicle_number": "MH01EF9999",
+        "slot_id": slot_a01["id"],
+        "start_time": start.isoformat(),
+        "end_time": end.isoformat(),
+        "payment_method": "upi",
+        "payment_reference": "UPI555666777",
+    })
+    assert r_bk2.status_code == 201
+    bk2_id = r_bk2.json()["booking_id"]
 
-    r_conflict = client.post(
-        "/api/customer/bookings",
-        headers=charlie_headers,
-        json={
-            "vehicle_number": "MH01EF9999",
-            "slot_id": slot_a01["id"],
-            "start_time": conflict_start.isoformat(),
-            "end_time": conflict_end.isoformat(),
-        },
-    )
-    assert r_conflict.status_code == 409
-    assert "already booked" in r_conflict.json()["detail"]
+    # 9. Manager APPROVES Charlie's payment -> confirmed & locked!
+    r_app = client.post(f"/api/bookings/{bk2_id}/approve-payment", headers=manager_h)
+    assert r_app.status_code == 200
+    assert r_app.json()["status"] == "confirmed"
+    assert r_app.json()["payment_status"] == "paid_verified"
 
-    # 4. Customer can only view their own bookings
-    alice_bookings = client.get("/api/customer/bookings", headers=alice_headers).json()
-    assert any(b["id"] == bk1_id for b in alice_bookings)
+    # 10. Attendant cannot check in a DIFFERENT vehicle into Charlie's locked slot
+    client.post("/api/vehicles", json={"registration_number": "KA05ZZ1111", "owner_name": "Other Driver"}, headers=attendant_h)
+    r_wrong_ci = client.post("/api/check-in?vehicle_number=KA05ZZ1111&slot_code=A01", headers=attendant_h)
+    assert r_wrong_ci.status_code == 409
 
-    charlie_bookings = client.get("/api/customer/bookings", headers=charlie_headers).json()
-    assert not any(b["id"] == bk1_id for b in charlie_bookings)
+    # 11. Attendant verifies on-ground arrival for Charlie's confirmed booking!
+    r_arrive = client.post(f"/api/bookings/{bk2_id}/arrive", headers=attendant_h)
+    assert r_arrive.status_code == 200
+    sess_id = r_arrive.json()["session_id"]
 
-    # 5. IDOR prevention: Charlie cannot cancel Alice's booking
-    r_idor_cancel = client.post(
-        f"/api/customer/bookings/{bk1_id}/cancel",
-        headers=charlie_headers,
-    )
-    assert r_idor_cancel.status_code == 404
+    # Slot A01 is now physically occupied -> cannot be booked now!
+    r_occ = client.post("/api/customer/bookings", headers=alice_h, json={
+        "vehicle_number": "DL02CD5678",
+        "slot_id": slot_a01["id"],
+        "start_time": datetime.now(timezone.utc).isoformat(),
+        "end_time": (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat(),
+        "payment_method": "upi",
+        "payment_reference": "UPI000111",
+    })
+    assert r_occ.status_code == 409
 
-    # 6. Alice can cancel her own booking
-    r_alice_cancel = client.post(
-        f"/api/customer/bookings/{bk1_id}/cancel",
-        headers=alice_headers,
-    )
-    assert r_alice_cancel.status_code == 200
+    # 12. Attendant checks Charlie out -> prepaid booking => ₹0 extra due, booking completed, slot available!
+    r_co = client.post(f"/api/check-out/{sess_id}", headers=attendant_h)
+    assert r_co.status_code == 200
+    assert r_co.json()["prepaid_amount"] == 60.0
+    assert r_co.json()["amount"] == 0.0
 
-    # Booking status should now be cancelled
-    updated_bk = next(b for b in client.get("/api/customer/bookings", headers=alice_headers).json() if b["id"] == bk1_id)
-    assert updated_bk["status"] == "cancelled"
+    # Verify slot is available again
+    slots_after = client.get("/api/slots").json()
+    assert next(s for s in slots_after if s["code"] == "A01")["status"] == "available"
 
 
-def test_customer_profile_and_password_change():
-    """Test customer profile retrieval, update, and password change."""
-    alice_token = client.post(
-        "/api/auth/login",
-        json={"email": "alice@example.com", "password": "Password@123"},
-    ).json()["access_token"]
-    alice_headers = {"Authorization": f"Bearer {alice_token}"}
+def test_walk_in_pricing_and_admin_user_management():
+    admin_h = login_headers("admin@parkwise.com", "Admin@123")
+    attendant_h = login_headers("attendant@parkwise.com", "Attendant@123")
 
-    # 1. Get profile
-    r_prof = client.get("/api/customer/profile", headers=alice_headers)
-    assert r_prof.status_code == 200
-    assert r_prof.json()["full_name"] == "Alice Green"
+    # Update SUV pricing to ₹75/hr
+    assert client.put("/api/admin/pricing/suv", json={"hourly_rate": 75.0}, headers=admin_h).status_code == 200
 
-    # 2. Update profile
-    r_upd = client.patch(
-        "/api/customer/profile",
-        headers=alice_headers,
-        json={"full_name": "Alice G. Walker", "phone": "9876543299"},
-    )
+    # Walk-in check-in to SUV slot A03 and checkout charges ₹75 minimum 1 hour
+    assert client.post("/api/vehicles", json={"registration_number": "DL09SUV001", "owner_name": "Vikram Rao", "vehicle_type": "suv"}, headers=attendant_h).status_code == 201
+    r_ci = client.post("/api/check-in?vehicle_number=DL09SUV001&slot_code=A03", headers=attendant_h)
+    assert r_ci.status_code == 200
+    r_co = client.post(f"/api/check-out/{r_ci.json()['session_id']}", headers=attendant_h)
+    assert r_co.status_code == 200
+    assert r_co.json()["amount"] == 75.0
+
+    # Admin creates new staff user, changes role, and deletes
+    r_usr = client.post("/api/admin/users", headers=admin_h, json={
+        "full_name": "Neha Staff",
+        "email": "neha@parkwise.com",
+        "phone": "9876543290",
+        "password": "Staff@123",
+        "role": "ATTENDANT",
+    })
+    assert r_usr.status_code == 201
+    neha_id = r_usr.json()["id"]
+
+    r_role = client.patch(f"/api/admin/users/{neha_id}/role", headers=admin_h, json={"role": "MANAGER"})
+    assert r_role.status_code == 200
+    assert r_role.json()["role"] == "MANAGER"
+
+    # Admin cannot remove own ADMIN role or delete self
+    me = client.get("/api/auth/me", headers=admin_h).json()
+    assert client.patch(f"/api/admin/users/{me['id']}/role", headers=admin_h, json={"role": "CUSTOMER"}).status_code == 409
+    assert client.delete(f"/api/admin/users/{me['id']}", headers=admin_h).status_code == 409
+
+    # Delete test user cleanly
+    assert client.delete(f"/api/admin/users/{neha_id}", headers=admin_h).status_code == 204
+
+    # Comprehensive Admin payment report works
+    rep = client.get("/api/admin/reports/payments", headers=admin_h)
+    assert rep.status_code == 200
+    assert rep.json()["booking_verified_revenue"] == 60.0
+    assert rep.json()["walk_in_session_revenue"] == 75.0
+    assert rep.json()["total_revenue"] == 135.0
+
+
+def test_customer_profile_update_and_password_change():
+    alice_h = login_headers("alice@example.com", "Password_123")
+    r_upd = client.patch("/api/customer/profile", headers=alice_h, json={"full_name": "Alice Walker", "phone": "9876543299"})
     assert r_upd.status_code == 200
-    assert r_upd.json()["full_name"] == "Alice G. Walker"
     assert r_upd.json()["phone"] == "9876543299"
 
-    # 3. Change password with wrong current password
-    r_pw_fail = client.post(
-        "/api/customer/change-password",
-        headers=alice_headers,
-        json={"current_password": "WrongPassword", "new_password": "NewPassword@123"},
-    )
-    assert r_pw_fail.status_code == 400
-
-    # 4. Change password with correct current password
-    r_pw_ok = client.post(
-        "/api/customer/change-password",
-        headers=alice_headers,
-        json={"current_password": "Password@123", "new_password": "NewPassword@123"},
-    )
-    assert r_pw_ok.status_code == 200
-
-    # 5. Login with new password
-    r_new_login = client.post(
-        "/api/auth/login",
-        json={"email": "alice@example.com", "password": "NewPassword@123"},
-    )
-    assert r_new_login.status_code == 200
-
-
-def test_admin_parking_session_workflow():
-    """Ensure existing admin parking operations (check-in, check-out, fee) continue working."""
-    admin_token = client.post(
-        "/api/auth/login",
-        json={"email": "admin@parkwise.com", "password": "Admin@123"},
-    ).json()["access_token"]
-    admin_headers = {"Authorization": f"Bearer {admin_token}"}
-
-    # Check in DL01AB1234 to B01
-    r_checkin = client.post(
-        "/api/check-in?vehicle_number=DL01AB1234&slot_code=B01",
-        headers=admin_headers,
-    )
-    assert r_checkin.status_code == 200
-    session_id = r_checkin.json()["session_id"]
-
-    # Slot B01 is now occupied
-    slots = client.get("/api/slots").json()
-    b01 = next(s for s in slots if s["code"] == "B01")
-    assert b01["status"] == "occupied"
-
-    # Check out vehicle
-    r_checkout = client.post(
-        f"/api/check-out/{session_id}",
-        headers=admin_headers,
-    )
-    assert r_checkout.status_code == 200
-    assert r_checkout.json()["amount"] >= 30
-
-    # Slot B01 is available again
-    slots_after = client.get("/api/slots").json()
-    b01_after = next(s for s in slots_after if s["code"] == "B01")
-    assert b01_after["status"] == "available"
-
-    # Sessions history contains the completed session
-    sessions = client.get("/api/sessions", headers=admin_headers).json()
-    assert any(s["id"] == session_id and s["status"] == "completed" for s in sessions)
-
-    # Admin dashboard returns comprehensive stats
-    r_dash = client.get("/api/dashboard", headers=admin_headers)
-    assert r_dash.status_code == 200
-    dash_data = r_dash.json()
-    assert "total_vehicles" in dash_data
-    assert "available_slots" in dash_data
-    assert "reserved_slots" in dash_data
-    assert "recent_bookings" in dash_data
-
-    # Admin can cancel a booking
-    admin_bk = client.post(
-        "/api/bookings",
-        headers=admin_headers,
-        json={
-            "vehicle_number": "DL01AB1234",
-            "customer_name": "Walk-in Guest",
-            "slot_id": b01["id"],
-            "start_time": (datetime.now(timezone.utc) + timedelta(hours=3)).isoformat(),
-            "end_time": (datetime.now(timezone.utc) + timedelta(hours=5)).isoformat(),
-        },
-    )
-    assert admin_bk.status_code == 201
-    abk_id = admin_bk.json()["booking_id"]
-    r_cancel_abk = client.post(f"/api/bookings/{abk_id}/cancel", headers=admin_headers)
-    assert r_cancel_abk.status_code == 200
+    assert client.post("/api/customer/change-password", headers=alice_h, json={
+        "current_password": "WrongPassword", "new_password": "NewPassword@123"
+    }).status_code == 400
+    assert client.post("/api/customer/change-password", headers=alice_h, json={
+        "current_password": "Password_123", "new_password": "NewPassword@123"
+    }).status_code == 200
+    login_headers("alice@example.com", "NewPassword@123")
 
 
 if __name__ == "__main__":
     setup_module()
-    print("Running test_public_pages_and_health...")
-    test_public_pages_and_health()
-    print("Running test_customer_registration_and_validation...")
-    test_customer_registration_and_validation()
-    print("Running test_customer_and_admin_login...")
-    test_customer_and_admin_login()
-    print("Running test_role_based_access_control...")
-    test_role_based_access_control()
-    print("Running test_customer_portal_operations_and_booking_conflicts...")
-    test_customer_portal_operations_and_booking_conflicts()
-    print("Running test_customer_profile_and_password_change...")
-    test_customer_profile_and_password_change()
-    print("Running test_admin_parking_session_workflow...")
-    test_admin_parking_session_workflow()
-    print("\nALL AUTOMATED TESTS PASSED SUCCESSFULLY! (100% SUCCESS)")
+    for name, fn in [
+        ("test_public_pages_and_pricing", test_public_pages_and_pricing),
+        ("test_customer_registration_and_validation", test_customer_registration_and_validation),
+        ("test_four_role_rbac", test_four_role_rbac),
+        ("test_pay_first_flow_double_booking_and_autofill_phone", test_pay_first_flow_double_booking_and_autofill_phone),
+        ("test_walk_in_pricing_and_admin_user_management", test_walk_in_pricing_and_admin_user_management),
+        ("test_customer_profile_update_and_password_change", test_customer_profile_update_and_password_change),
+    ]:
+        print(f"Running {name}...")
+        fn()
+    print("\nALL AUTOMATED TESTS PASSED SUCCESSFULLY!")

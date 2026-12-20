@@ -58,6 +58,17 @@
             color: #fcd38d;
         }
 
+        body.dark .slot.pending {
+            background: #473114;
+            color: #fdba74;
+            border: 1px dashed #f59e0b;
+        }
+
+        body.dark .slot.maintenance {
+            background: #2c3048;
+            color: #9ca3af;
+        }
+
         body.dark .pill.green {
             background: #173c31;
             color: #6ee7a8;
@@ -684,6 +695,17 @@
             color: #b77a12;
         }
 
+        .slot.pending {
+            background: #fff5e0;
+            color: #b45309;
+            border: 1px dashed #f59e0b;
+        }
+
+        .slot.maintenance {
+            background: #eceef5;
+            color: #646982;
+        }
+
         .slot:hover {
             outline: 2px solid var(--primary);
         }
@@ -1290,7 +1312,35 @@
          * ============================ */
         let currentPage = 'dashboard';
         let customerName = 'Customer';
+        let customerProfile = null;
+        let pricingRates = { car: 30, bike: 15, suv: 50, other: 30 };
         let availableSlots = [];
+
+        const BOOKING_STATUS_META = {
+            payment_verification_pending: { label: 'Payment Verification Pending', pill: 'amber' },
+            confirmed: { label: 'Confirmed & Locked', pill: 'green' },
+            checked_in: { label: 'Checked In', pill: 'blue' },
+            completed: { label: 'Completed', pill: 'blue' },
+            payment_rejected: { label: 'Payment Rejected', pill: 'red' },
+            cancelled: { label: 'Cancelled', pill: 'red' }
+        };
+
+        const money = (n) => '₹' + Number(n || 0).toLocaleString('en-IN', { maximumFractionDigits: 2 });
+
+        function estimateAmount(slotType, startStr, endStr) {
+            if (!startStr || !endStr) return { hours: 0, rate: 0, amount: 0 };
+            const diffMs = new Date(endStr) - new Date(startStr);
+            if (isNaN(diffMs) || diffMs <= 0) return { hours: 0, rate: 0, amount: 0 };
+            const rawHours = diffMs / 3600000;
+            const billableHours = Math.max(1, rawHours);
+            const rate = Number(pricingRates[(slotType || 'car').toLowerCase()] ?? 30);
+            return { hours: rawHours, rate, amount: Math.round(billableHours * rate * 100) / 100 };
+        }
+
+        function bookingBadgeHtml(status) {
+            const meta = BOOKING_STATUS_META[status] || { label: String(status || '—').replace(/_/g, ' '), pill: 'blue' };
+            return `<span class="pill ${meta.pill}">${escapeHtml(meta.label)}</span>`;
+        }
 
         const $ = (s) => document.querySelector(s);
         const $$ = (s) => document.querySelectorAll(s);
@@ -1438,6 +1488,7 @@
                 await request('/auth/logout', { method: 'POST' });
             } catch {}
             localStorage.removeItem('access_token');
+            localStorage.removeItem('user');
             window.location.href = '/login.html';
         }
 
@@ -1542,10 +1593,11 @@
                 request('/customer/bookings')
             ]);
 
-            const totalAvailable = dashboard.total_available ?? dashboard.total_available_slots ?? 0;
-            const availableCar = dashboard.available_car ?? dashboard.available_car_slots ?? 0;
-            const availableBike = dashboard.available_bike ?? dashboard.available_bike_slots ?? 0;
+            const totalAvailable = dashboard.total_available ?? 0;
+            const availableCar = dashboard.available_car ?? 0;
+            const availableBike = dashboard.available_bike ?? 0;
             const totalBookings = dashboard.total_bookings ?? (bookings ? bookings.length : 0);
+            const pendingPayments = dashboard.pending_payments ?? 0;
             const upcoming = dashboard.upcoming_bookings || [];
             const activity = dashboard.recent_activity || [];
 
@@ -1564,7 +1616,7 @@
                         '🚗',
                         availableCar,
                         'Available Car Slots',
-                        'Four-wheeler parking',
+                        dashboard.available_suv ? `${dashboard.available_suv} SUV slot(s) also open` : 'Four-wheeler parking',
                         '#e9f3ff',
                         '#2688e8'
                     )}
@@ -1580,7 +1632,7 @@
                         '▦',
                         totalBookings,
                         'My Total Bookings',
-                        'All your reservations',
+                        pendingPayments > 0 ? `${pendingPayments} awaiting payment check` : 'All your reservations',
                         '#fff2e5',
                         '#e89a32'
                     )}
@@ -1605,7 +1657,7 @@
                                             <b>${escapeHtml(b.slot_code || b.slot || '—')} · ${escapeHtml(b.vehicle_number || '')}</b>
                                             <small>${formatDateShort(b.start_time)} → ${formatDateShort(b.end_time)}</small>
                                         </div>
-                                        <span class="pill green">${escapeHtml(b.status || 'confirmed')}</span>
+                                        <span class="pill ${b.status === 'confirmed' ? 'green' : b.status === 'payment_verification_pending' ? 'amber' : 'blue'}">${escapeHtml(BOOKING_STATUS_META[b.status]?.label || b.status || 'pending')}</span>
                                     </div>
                                 `).join('')
                                 : `
@@ -1693,12 +1745,15 @@
                                 <option value="">All Types</option>
                                 <option value="car">Car</option>
                                 <option value="bike">Bike</option>
+                                <option value="suv">SUV</option>
                             </select>
                             <select class="filter-select" id="slotStatusFilter">
                                 <option value="">All Statuses</option>
                                 <option value="available">Available</option>
                                 <option value="occupied">Occupied</option>
                                 <option value="reserved">Reserved</option>
+                                <option value="pending">Pending Verification</option>
+                                <option value="maintenance">Maintenance</option>
                             </select>
                             <button class="secondary-btn" id="refreshSlotsBtn" type="button" style="padding:9px 13px;font-size:12px">
                                 ↻ Refresh
@@ -1712,7 +1767,10 @@
                                 <i style="background:#8065ed"></i> Occupied
                             </span>
                             <span>
-                                <i style="background:#f59e0b"></i> Reserved
+                                <i style="background:#e8b04b"></i> Reserved
+                            </span>
+                            <span>
+                                <i style="background:#f59e0b"></i> Pending
                             </span>
                         </div>
                     </div>
@@ -1783,26 +1841,41 @@
          * Open booking modal pre-filled with selected slot
          */
         function openBookingModal(slotId, slotCode, slotType) {
-            $('#modalTitle').textContent = `Book Slot ${slotCode}`;
+            $('#modalTitle').textContent = `Pay & Book Slot ${slotCode}`;
             const startVal = nowLocal();
             const endVal = hoursFromNowLocal(2);
+            const savedPhone = customerProfile?.phone || '';
+            const est0 = estimateAmount(slotType, startVal, endVal);
 
             $('#modalFields').innerHTML = `
                 <div class="field full">
                     <label>Selected Slot</label>
-                    <input type="text" value="${escapeHtml(slotCode)} (${escapeHtml(slotType.toUpperCase())})" disabled>
+                    <input type="text" value="${escapeHtml(slotCode)} (${escapeHtml(slotType.toUpperCase())}) — ${money(pricingRates[slotType] ?? 30)}/hr" disabled>
                     <input type="hidden" name="slot_id" value="${slotId}">
                 </div>
-                <div class="field full">
-                    <label>Vehicle Registration Number</label>
+                <div class="field">
+                    <label>Vehicle Registration</label>
                     <input
                         name="vehicle_number"
                         type="text"
                         placeholder="e.g. DL10AB1234"
                         required
-                        pattern="[A-Za-z0-9 -]{4,20}"
-                        title="Enter a valid vehicle registration number"
+                        pattern="(?=.*[A-Za-z])(?=.*[0-9])[A-Za-z0-9 -]{6,20}"
+                        title="Use 6–20 letters and digits, e.g. DL10AB1234"
                         autofocus
+                    >
+                </div>
+                <div class="field">
+                    <label>Phone Number ${savedPhone ? '(Auto-filled)' : ''}</label>
+                    <input
+                        name="customer_phone"
+                        type="tel"
+                        value="${escapeHtml(savedPhone)}"
+                        placeholder="10-digit mobile"
+                        required
+                        pattern="[6-9][0-9]{9}"
+                        maxlength="10"
+                        title="Enter a valid 10-digit Indian mobile number"
                     >
                 </div>
                 <div class="field">
@@ -1825,17 +1898,57 @@
                         required
                     >
                 </div>
+                <div class="field">
+                    <label>Payment Method</label>
+                    <select name="payment_method" required>
+                        <option value="upi">UPI</option>
+                        <option value="card">Credit / Debit Card</option>
+                        <option value="netbanking">NetBanking</option>
+                        <option value="wallet">Wallet</option>
+                    </select>
+                </div>
+                <div class="field">
+                    <label>Payment Ref / Txn ID</label>
+                    <input
+                        name="payment_reference"
+                        type="text"
+                        placeholder="e.g. UPI984512345"
+                        required
+                        minlength="4"
+                        maxlength="80"
+                    >
+                </div>
+                <div class="field full">
+                    <div class="booking-summary">
+                        <div class="summary-row">
+                            <span class="label">Payable First (Rate × Hours)</span>
+                            <span class="value" id="modalPayAmount">${money(est0.amount)}</span>
+                        </div>
+                        <div class="summary-row">
+                            <span class="label">Flow</span>
+                            <span class="value">Pay → Pending Verification → Confirmed & Locked</span>
+                        </div>
+                    </div>
+                </div>
             `;
 
-            /* Link start_time to end_time min */
             const startInput = $('#modalFields [name="start_time"]');
             const endInput = $('#modalFields [name="end_time"]');
+            const submitBtn = $('#modalSubmitBtn');
+            const updateModalAmount = () => {
+                const est = estimateAmount(slotType, startInput.value, endInput.value);
+                $('#modalPayAmount').textContent = est.amount > 0 ? money(est.amount) : 'Invalid range';
+                submitBtn.textContent = est.amount > 0 ? `Pay ${money(est.amount)} & Submit` : 'Submit Booking';
+            };
             startInput.addEventListener('change', () => {
                 endInput.min = startInput.value;
                 if (endInput.value && endInput.value < startInput.value) {
                     endInput.value = startInput.value;
                 }
+                updateModalAmount();
             });
+            endInput.addEventListener('change', updateModalAmount);
+            updateModalAmount();
 
             $('#modal').classList.add('show');
 
@@ -1844,7 +1957,6 @@
                 const fd = new FormData(e.target);
                 const data = Object.fromEntries(fd.entries());
                 const vehicleNumber = (data.vehicle_number || '').trim().toUpperCase();
-
                 const startDt = new Date(data.start_time);
                 const endDt = new Date(data.end_time);
 
@@ -1852,34 +1964,38 @@
                     toast('Please select valid start and end dates/times.');
                     return;
                 }
-
                 if (endDt <= startDt) {
                     toast('End time must be after start time.');
                     return;
                 }
 
-                const btn = $('#modalSubmitBtn');
-                btn.disabled = true;
-                btn.textContent = 'Confirming…';
+                submitBtn.disabled = true;
+                submitBtn.textContent = 'Submitting Payment…';
 
                 try {
-                    await request('/customer/bookings', {
+                    const res = await request('/customer/bookings', {
                         method: 'POST',
                         body: JSON.stringify({
                             vehicle_number: vehicleNumber,
+                            customer_phone: (data.customer_phone || '').trim(),
                             slot_id: Number(data.slot_id),
                             start_time: startDt.toISOString(),
-                            end_time: endDt.toISOString()
+                            end_time: endDt.toISOString(),
+                            payment_method: data.payment_method,
+                            payment_reference: (data.payment_reference || '').trim()
                         })
                     });
+                    if (customerProfile && !customerProfile.phone && data.customer_phone) {
+                        customerProfile.phone = data.customer_phone.trim();
+                    }
                     $('#modal').classList.remove('show');
-                    toast('Booking confirmed successfully!');
+                    toast(res.message || 'Payment submitted! Pending Manager/Admin verification.');
                     setPage('bookings');
                 } catch (err) {
                     toast(err.message);
                 } finally {
-                    btn.disabled = false;
-                    btn.textContent = 'Confirm Booking';
+                    submitBtn.disabled = false;
+                    updateModalAmount();
                 }
             };
         }
@@ -1888,22 +2004,30 @@
          *  Page 3: Book Parking (Form)
          * ============================ */
         async function renderBookForm(root) {
-            const slots = await request('/customer/slots?status=available');
-            availableSlots = slots || [];
             const defaultStart = nowLocal();
             const defaultEnd = hoursFromNowLocal(2);
+            const savedPhone = customerProfile?.phone || '';
+
+            const fetchWindowSlots = async (startStr, endStr) => {
+                const startIso = new Date(startStr).toISOString();
+                const endIso = new Date(endStr).toISOString();
+                return await request(`/customer/slots?start_time=${encodeURIComponent(startIso)}&end_time=${encodeURIComponent(endIso)}`);
+            };
+
+            let allWindowSlots = await fetchWindowSlots(defaultStart, defaultEnd);
+            availableSlots = (allWindowSlots || []).filter(s => s.status === 'available');
 
             root.innerHTML = `
                 <section class="panel booking-form-card">
                     <div class="panel-head">
-                        <h3>Book a Parking Slot</h3>
-                        <span class="muted">${availableSlots.length} slots available</span>
+                        <h3>Pay & Book a Parking Slot</h3>
+                        <span class="muted" id="bfAvailCount">${availableSlots.length} slot(s) open for selected time</span>
                     </div>
 
                     <form id="bookingForm">
                         <div class="form-grid">
                             <!-- Vehicle Number -->
-                            <div class="field full">
+                            <div class="field">
                                 <label>Vehicle Registration Number</label>
                                 <input
                                     name="vehicle_number"
@@ -1911,22 +2035,26 @@
                                     placeholder="e.g. DL10AB1234"
                                     required
                                     id="bfVehicle"
-                                    pattern="[A-Za-z0-9 -]{4,20}"
-                                    title="Enter a valid vehicle registration number"
+                                    pattern="(?=.*[A-Za-z])(?=.*[0-9])[A-Za-z0-9 -]{6,20}"
+                                    title="Use 6–20 letters and digits, e.g. DL10AB1234"
                                 >
                             </div>
 
-                            <!-- Slot Selection -->
-                            <div class="field full">
-                                <label>Select Parking Slot</label>
-                                <select name="slot_id" required id="bfSlot">
-                                    <option value="">— Choose an available slot —</option>
-                                    ${availableSlots.map(s => `
-                                        <option value="${s.id}">
-                                            ${escapeHtml(s.code)} — ${s.slot_type.toUpperCase()}${s.zone ? ' · ' + escapeHtml(s.zone) : ''}
-                                        </option>
-                                    `).join('')}
-                                </select>
+                            <!-- Phone Number (Auto-filled from profile) -->
+                            <div class="field">
+                                <label>Mobile Number ${savedPhone ? '(Auto-filled)' : ''}</label>
+                                <input
+                                    name="customer_phone"
+                                    type="tel"
+                                    id="bfPhone"
+                                    value="${escapeHtml(savedPhone)}"
+                                    placeholder="10-digit mobile number"
+                                    required
+                                    pattern="[6-9][0-9]{9}"
+                                    maxlength="10"
+                                    title="Enter a valid 10-digit Indian mobile number"
+                                >
+                                ${savedPhone ? '<small class="muted" style="font-size:10px">Auto-filled from your saved profile.</small>' : ''}
                             </div>
 
                             <!-- Start Time -->
@@ -1954,15 +2082,53 @@
                                     min="${defaultStart}"
                                 >
                             </div>
+
+                            <!-- Slot Selection -->
+                            <div class="field full">
+                                <label>Select Parking Slot</label>
+                                <select name="slot_id" required id="bfSlot">
+                                    <option value="">— Choose an available slot —</option>
+                                    ${(allWindowSlots || []).map(s => `
+                                        <option value="${s.id}" data-type="${escapeHtml(s.slot_type)}" ${s.status !== 'available' ? 'disabled' : ''}>
+                                            ${escapeHtml(s.code)} — ${s.slot_type.toUpperCase()} (${money(pricingRates[s.slot_type] ?? 30)}/hr)${s.zone ? ' · ' + escapeHtml(s.zone) : ''}${s.status !== 'available' ? ` [${s.status.toUpperCase()}]` : ''}
+                                        </option>
+                                    `).join('')}
+                                </select>
+                            </div>
+
+                            <!-- Payment Method -->
+                            <div class="field">
+                                <label>Payment Method (Pay First)</label>
+                                <select name="payment_method" id="bfPayMethod" required>
+                                    <option value="upi">UPI</option>
+                                    <option value="card">Credit / Debit Card</option>
+                                    <option value="netbanking">NetBanking</option>
+                                    <option value="wallet">Wallet</option>
+                                </select>
+                            </div>
+
+                            <!-- Transaction Reference -->
+                            <div class="field">
+                                <label>Payment Reference / Txn ID</label>
+                                <input
+                                    name="payment_reference"
+                                    type="text"
+                                    id="bfPayRef"
+                                    placeholder="e.g. UPI984512345"
+                                    required
+                                    minlength="4"
+                                    maxlength="80"
+                                >
+                            </div>
                         </div>
 
                         <!-- Booking Summary -->
                         <div class="booking-summary" id="bookingSummary" style="margin-top:20px">
                             <div style="font-weight:700;margin-bottom:10px;font-size:13px">
-                                Booking Summary
+                                Pay-First Booking Summary
                             </div>
                             <div class="summary-row">
-                                <span class="label">Vehicle</span>
+                                <span class="label">Vehicle / Phone</span>
                                 <span class="value" id="sumVehicle">—</span>
                             </div>
                             <div class="summary-row">
@@ -1981,54 +2147,76 @@
                                 <span class="label">Duration</span>
                                 <span class="value" id="sumDuration">—</span>
                             </div>
+                            <div class="summary-row" style="border-top:1px solid var(--line);margin-top:6px;padding-top:10px">
+                                <span class="label"><b>Total Payable First</b></span>
+                                <span class="value" id="sumAmount" style="color:var(--primary);font-size:15px">—</span>
+                            </div>
                         </div>
 
                         <!-- Actions -->
-                        <div style="margin-top:22px;display:flex;justify-content:flex-end;gap:10px">
-                            <button
-                                type="button"
-                                class="secondary-btn"
-                                onclick="setPage('slots')"
-                            >
+                        <div style="margin-top:22px;display:flex;justify-content:flex-end;gap:10px;flex-wrap:wrap">
+                            <button type="button" class="secondary-btn" onclick="setPage('slots')">
                                 Browse Slots
                             </button>
                             <button type="submit" class="primary-btn" id="bfSubmit">
-                                Confirm Booking
+                                Pay & Submit Booking
                             </button>
                         </div>
                     </form>
                 </section>
             `;
 
-            /* Live summary updates */
+            const populateSlotOptions = async () => {
+                const startVal = $('#bfStart').value;
+                const endVal = $('#bfEnd').value;
+                if (!startVal || !endVal || new Date(endVal) <= new Date(startVal)) return;
+                const currentSel = $('#bfSlot').value;
+                try {
+                    allWindowSlots = await fetchWindowSlots(startVal, endVal);
+                    availableSlots = (allWindowSlots || []).filter(s => s.status === 'available');
+                    $('#bfAvailCount').textContent = `${availableSlots.length} slot(s) open for selected time`;
+                    $('#bfSlot').innerHTML = `<option value="">— Choose an available slot —</option>` +
+                        (allWindowSlots || []).map(s => `
+                            <option value="${s.id}" data-type="${escapeHtml(s.slot_type)}" ${s.status !== 'available' ? 'disabled' : ''} ${String(s.id) === currentSel && s.status === 'available' ? 'selected' : ''}>
+                                ${escapeHtml(s.code)} — ${s.slot_type.toUpperCase()} (${money(pricingRates[s.slot_type] ?? 30)}/hr)${s.zone ? ' · ' + escapeHtml(s.zone) : ''}${s.status !== 'available' ? ` [${s.status.toUpperCase()}]` : ''}
+                            </option>
+                        `).join('');
+                } catch {}
+                updateSummary();
+            };
+
             const updateSummary = () => {
                 const vehicle = ($('#bfVehicle').value || '').trim().toUpperCase();
+                const phone = ($('#bfPhone').value || '').trim();
                 const slotSelect = $('#bfSlot');
-                const slotText = slotSelect.options[slotSelect.selectedIndex]?.text || '—';
+                const opt = slotSelect.options[slotSelect.selectedIndex];
+                const slotText = slotSelect.value ? opt?.text : '—';
+                const slotType = opt?.dataset?.type || 'car';
                 const start = $('#bfStart').value;
                 const end = $('#bfEnd').value;
 
-                $('#sumVehicle').textContent = vehicle || '—';
+                $('#sumVehicle').textContent = vehicle ? `${vehicle}${phone ? ' · ' + phone : ''}` : (phone || '—');
                 $('#sumSlot').textContent = slotSelect.value ? slotText : '—';
                 $('#sumStart').textContent = start ? formatDateTime(start) : '—';
                 $('#sumEnd').textContent = end ? formatDateTime(end) : '—';
 
-                if (start && end) {
+                const est = estimateAmount(slotType, start, end);
+                if (start && end && est.hours > 0) {
                     const diffMs = new Date(end) - new Date(start);
-                    if (diffMs > 0) {
-                        const hours = Math.floor(diffMs / 3600000);
-                        const mins = Math.floor((diffMs % 3600000) / 60000);
-                        $('#sumDuration').textContent =
-                            hours > 0 ? `${hours}h ${mins}m` : `${mins}m`;
-                    } else {
-                        $('#sumDuration').textContent = 'Invalid range';
-                    }
+                    const hours = Math.floor(diffMs / 3600000);
+                    const mins = Math.floor((diffMs % 3600000) / 60000);
+                    $('#sumDuration').textContent = hours > 0 ? `${hours}h ${mins}m` : `${mins}m`;
+                    $('#sumAmount').textContent = slotSelect.value ? `${money(est.amount)} (${money(est.rate)}/hr)` : 'Select a slot';
+                    $('#bfSubmit').textContent = slotSelect.value ? `Pay ${money(est.amount)} & Submit` : 'Pay & Submit Booking';
                 } else {
-                    $('#sumDuration').textContent = '—';
+                    $('#sumDuration').textContent = 'Invalid range';
+                    $('#sumAmount').textContent = '—';
+                    $('#bfSubmit').textContent = 'Pay & Submit Booking';
                 }
             };
 
             $('#bfVehicle').addEventListener('input', updateSummary);
+            $('#bfPhone').addEventListener('input', updateSummary);
             $('#bfSlot').addEventListener('change', updateSummary);
             $('#bfStart').addEventListener('change', () => {
                 const startVal = $('#bfStart').value;
@@ -2036,20 +2224,17 @@
                 if ($('#bfEnd').value && $('#bfEnd').value < startVal) {
                     $('#bfEnd').value = startVal;
                 }
-                updateSummary();
+                populateSlotOptions();
             });
-            $('#bfEnd').addEventListener('change', updateSummary);
+            $('#bfEnd').addEventListener('change', populateSlotOptions);
 
-            // Initial summary calculation
             updateSummary();
 
-            /* Form submission */
             $('#bookingForm').onsubmit = async (e) => {
                 e.preventDefault();
                 const fd = new FormData(e.target);
                 const data = Object.fromEntries(fd.entries());
                 const vehicleNumber = (data.vehicle_number || '').trim().toUpperCase();
-
                 const startDt = new Date(data.start_time);
                 const endDt = new Date(data.end_time);
 
@@ -2057,7 +2242,6 @@
                     toast('Please select valid start and end dates/times.');
                     return;
                 }
-
                 if (endDt <= startDt) {
                     toast('End time must be after start time.');
                     return;
@@ -2065,23 +2249,29 @@
 
                 const btn = $('#bfSubmit');
                 btn.disabled = true;
-                btn.textContent = 'Booking…';
+                btn.textContent = 'Submitting Payment…';
 
                 try {
-                    await request('/customer/bookings', {
+                    const res = await request('/customer/bookings', {
                         method: 'POST',
                         body: JSON.stringify({
                             vehicle_number: vehicleNumber,
+                            customer_phone: (data.customer_phone || '').trim(),
                             slot_id: Number(data.slot_id),
                             start_time: startDt.toISOString(),
-                            end_time: endDt.toISOString()
+                            end_time: endDt.toISOString(),
+                            payment_method: data.payment_method,
+                            payment_reference: (data.payment_reference || '').trim()
                         })
                     });
-                    toast('Booking confirmed successfully!');
+                    if (customerProfile && !customerProfile.phone && data.customer_phone) {
+                        customerProfile.phone = data.customer_phone.trim();
+                    }
+                    toast(res.message || 'Payment submitted! Pending Manager/Admin verification.');
                     setPage('bookings');
                 } catch (err) {
                     btn.disabled = false;
-                    btn.textContent = 'Confirm Booking';
+                    updateSummary();
                     toast(err.message);
                 }
             };
@@ -2108,8 +2298,8 @@
                                     <th>BOOKING ID</th>
                                     <th>SLOT</th>
                                     <th>VEHICLE</th>
-                                    <th>START TIME</th>
-                                    <th>END TIME</th>
+                                    <th>WINDOW</th>
+                                    <th>PAYMENT</th>
                                     <th>STATUS</th>
                                     <th>ACTIONS</th>
                                 </tr>
@@ -2117,25 +2307,22 @@
                             <tbody>
                                 ${bookings && bookings.length > 0
                                     ? bookings.map(b => {
-                                        const statusClass = b.status === 'confirmed' ? 'green'
-                                            : b.status === 'cancelled' ? 'red'
-                                            : b.status === 'completed' ? 'blue'
-                                            : 'amber';
-
-                                        const canCancel = b.status === 'confirmed'
-                                            && new Date(b.start_time) > new Date();
+                                        const canCancel = (b.status === 'payment_verification_pending')
+                                            || (b.status === 'confirmed' && new Date(b.start_time) > new Date());
 
                                         return `
                                             <tr>
                                                 <td><b>#BK-${b.id}</b></td>
                                                 <td>${escapeHtml(b.slot_code || '—')}</td>
-                                                <td>${escapeHtml(b.vehicle_number)}</td>
-                                                <td>${formatDateTime(b.start_time)}</td>
-                                                <td>${formatDateTime(b.end_time)}</td>
+                                                <td>${escapeHtml(b.vehicle_number)}<br><small class="muted">${escapeHtml(b.customer_phone || '')}</small></td>
+                                                <td><small>${formatDateShort(b.start_time)}<br>→ ${formatDateShort(b.end_time)}</small></td>
                                                 <td>
-                                                    <span class="pill ${statusClass}">
-                                                        ${escapeHtml(b.status)}
-                                                    </span>
+                                                    <b>${money(b.amount)}</b>
+                                                    <br><small class="muted">${escapeHtml((b.payment_method || 'upi').toUpperCase())} · ${escapeHtml(b.payment_reference || '—')}</small>
+                                                </td>
+                                                <td>
+                                                    ${bookingBadgeHtml(b.status)}
+                                                    ${b.rejection_reason ? `<br><small style="color:var(--red)">${escapeHtml(b.rejection_reason)}</small>` : ''}
                                                 </td>
                                                 <td>
                                                     ${canCancel
@@ -2238,11 +2425,12 @@
                                     <label>Phone Number</label>
                                     <input
                                         name="phone"
-                                        type="text"
+                                        type="tel"
                                         value="${escapeHtml(profile.phone || '')}"
-                                        placeholder="Enter your phone number"
-                                        pattern="[0-9]{10,15}"
-                                        title="Enter a valid phone number"
+                                        placeholder="10-digit Indian mobile"
+                                        pattern="[6-9][0-9]{9}"
+                                        maxlength="10"
+                                        title="Enter a valid 10-digit Indian mobile number"
                                     >
                                 </div>
                                 <div class="field">
@@ -2374,17 +2562,19 @@
                 btn.textContent = 'Saving…';
 
                 try {
-                    await request('/customer/profile', {
+                    const updated = await request('/customer/profile', {
                         method: 'PATCH',
                         body: JSON.stringify({
                             full_name: data.full_name,
                             phone: data.phone
                         })
                     });
+                    customerProfile = updated;
+                    localStorage.setItem('user', JSON.stringify(updated));
                     toast('Profile updated successfully!');
 
                     /* Update topbar name */
-                    customerName = data.full_name;
+                    customerName = updated.full_name;
                     $('#topbarName').textContent = customerName;
                     $('#avatarInitial').textContent = customerName.charAt(0).toUpperCase();
                     $('#pageTitle').innerHTML =
@@ -2408,7 +2598,7 @@
                     upper: /[A-Z]/.test(val),
                     lower: /[a-z]/.test(val),
                     digit: /[0-9]/.test(val),
-                    special: /[^A-Za-z0-9]/.test(val)
+                    special: /[^A-Za-z0-9\s]/.test(val)
                 };
 
                 Object.keys(rules).forEach(rule => {
@@ -2441,7 +2631,7 @@
                 }
 
                 if (!/[A-Z]/.test(newPw) || !/[a-z]/.test(newPw) ||
-                    !/[0-9]/.test(newPw) || !/[^A-Za-z0-9]/.test(newPw)) {
+                    !/[0-9]/.test(newPw) || !/[^A-Za-z0-9\s]/.test(newPw)) {
                     toast('Password does not meet all requirements.');
                     return;
                 }
@@ -2545,11 +2735,43 @@
          * ============================ */
         async function init() {
             try {
-                /* Load customer info for topbar */
                 const me = await request('/auth/me');
+                if (!me) return;
+
+                if (me.role !== 'CUSTOMER') {
+                    const root = $('#pageContent');
+                    root.innerHTML = `
+                        <div class="panel empty" style="max-width:540px;margin:40px auto">
+                            <div style="font-size:40px;margin-bottom:12px">🔒</div>
+                            <h2 style="font-size:20px;margin-bottom:8px">Staff Account Detected</h2>
+                            <p class="muted" style="margin-bottom:22px">
+                                You are signed in as ${escapeHtml(me.role)} (${escapeHtml(me.email)}).
+                                Please use the Operations & Admin Workspace.
+                            </p>
+                            <div style="display:flex;gap:10px;justify-content:center;flex-wrap:wrap">
+                                <a href="/index.html" class="primary-btn" style="text-decoration:none">Go to Operations Portal →</a>
+                                <button class="secondary-btn" onclick="logout()">Sign Out</button>
+                            </div>
+                        </div>
+                    `;
+                    return;
+                }
+
+                customerProfile = me;
+                localStorage.setItem('user', JSON.stringify(me));
                 customerName = me.full_name || me.email || 'Customer';
                 $('#topbarName').textContent = customerName;
                 $('#avatarInitial').textContent = customerName.charAt(0).toUpperCase();
+
+                /* Load live pricing rates for pay-first booking estimates */
+                try {
+                    const rates = await request('/pricing');
+                    if (Array.isArray(rates)) {
+                        rates.forEach(r => {
+                            pricingRates[r.vehicle_type] = Number(r.hourly_rate);
+                        });
+                    }
+                } catch {}
 
                 /* Load the default page */
                 setPage('dashboard');

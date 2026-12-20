@@ -799,7 +799,7 @@
             const hasUpper = /[A-Z]/.test(val);
             const hasLower = /[a-z]/.test(val);
             const hasNum = /\d/.test(val);
-            const hasSpec = /[!@#$%^&*(),.?":{}|<>]/.test(val);
+            const hasSpec = /[^A-Za-z0-9\s]/.test(val);
 
             setRule(ruleLength, hasLen);
             setRule(ruleUpper, hasUpper);
@@ -926,7 +926,12 @@
                 const data = await response.json();
 
                 if (!response.ok) {
-                    const errorMsg = data.detail || 'Registration failed. Please check your information.';
+                    let errorMsg = 'Registration failed. Please check your information.';
+                    if (typeof data.detail === 'string') {
+                        errorMsg = data.detail;
+                    } else if (Array.isArray(data.detail)) {
+                        errorMsg = data.detail.map(item => item.msg || String(item)).join('; ');
+                    }
                     apiError.textContent = errorMsg;
                     apiError.classList.add('show');
                     return;
