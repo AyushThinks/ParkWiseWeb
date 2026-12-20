@@ -21,16 +21,9 @@ from .auth import (
 )
 from .database import Base, engine, get_db, run_migrations
 from .models import (
-    BLOCKING_BOOKING_STATUSES,
     BOOKING_CANCELLED,
     BOOKING_CHECKED_IN,
     BOOKING_COMPLETED,
-    BOOKING_CONFIRMED,
-    BOOKING_PAYMENT_PENDING,
-    BOOKING_PAYMENT_REJECTED,
-    PAYMENT_CANCELLED,
-    PAYMENT_PENDING,
-    PAYMENT_REJECTED,
     PAYMENT_VERIFIED,
     ROLE_ADMIN,
     ROLE_MANAGER,
@@ -40,6 +33,7 @@ from .services import (
     calculate_fee,
     ensure_slot_bookable,
     get_effective_slot_statuses,
+    natural_slot_sort_key,
     serialize_booking,
 )
 
@@ -48,8 +42,8 @@ run_migrations()
 
 app = FastAPI(
     title="ParkWise API",
-    version="2.0.0",
-    description="Role-based smart parking management system with pay-first verification.",
+    version="2.1.0",
+    description="Role-based smart parking management system.",
 )
 
 app.add_middleware(
@@ -67,7 +61,7 @@ app.include_router(customer_routes.router)
 @app.get("/api/health", tags=["System"])
 def health_check():
     """Confirm that the API process is responding."""
-    return {"status": "ok", "service": "ParkWise API", "version": "2.0.0"}
+    return {"status": "ok", "service": "ParkWise API", "version": "2.1.0"}
 
 
 # ---------------------------------------------------------------------------
@@ -128,99 +122,54 @@ def get_dashboard(
     db: Session = Depends(get_db),
 ):
     """Return live dashboard metrics tailored to the signed-in staff role."""
-    all_slots = db.query(models.ParkingSlot).all()
+    all_slots = sorted(
+        db.query(models.ParkingSlot).all(),
+        key=lambda s: natural_slot_sort_key(s.code),
+    )
     status_map = get_effective_slot_statuses(db, all_slots)
 
     total_slots = len(all_slots)
     occupied_slots = sum(1 for s in all_slots if status_map[s.id] == "occupied")
-    reserved_slots = sum(1 for s in all_slots if status_map[s.id] == "reserved")
-    pending_slots = sum(1 for s in all_slots if status_map[s.id] == "pending")
     maintenance_slots = sum(1 for s in all_slots if status_map[s.id] == "maintenance")
     available_slots = sum(1 for s in all_slots if status_map[s.id] == "available")
 
     total_vehicles = db.query(models.Vehicle).count()
-    active_sessions = db.query(models.ParkingSession).filter(
-        models.ParkingSession.status == "active"
-    ).count()
-    pending_verifications = db.query(models.Booking).filter(
-        models.Booking.status == BOOKING_PAYMENT_PENDING
-    ).count()
-    confirmed_bookings = db.query(models.Booking).filter(
-        models.Booking.status == BOOKING_CONFIRMED
+    active_checked_in = db.query(models.Booking).filter(
+        models.Booking.status == BOOKING_CHECKED_IN
     ).count()
 
     today = utc_now().date()
-    today_session_revenue = db.query(
-        func.coalesce(func.sum(models.ParkingSession.amount), 0)
-    ).filter(
-        models.ParkingSession.status == "completed",
-        cast(models.ParkingSession.exit_time, Date) == today,
-    ).scalar()
-
     today_booking_revenue = db.query(
         func.coalesce(func.sum(models.Booking.amount), 0)
     ).filter(
         models.Booking.payment_status == PAYMENT_VERIFIED,
-        cast(models.Booking.verified_at, Date) == today,
+        cast(models.Booking.paid_at, Date) == today,
     ).scalar()
-
-    recent_sessions = (
-        db.query(models.ParkingSession)
-        .options(
-            joinedload(models.ParkingSession.vehicle),
-            joinedload(models.ParkingSession.slot),
-        )
-        .order_by(models.ParkingSession.entry_time.desc())
-        .limit(6)
-        .all()
-    )
 
     recent_bookings = (
         db.query(models.Booking)
-        .options(
-            joinedload(models.Booking.slot),
-            joinedload(models.Booking.verified_by),
-        )
+        .options(joinedload(models.Booking.slot))
         .order_by(models.Booking.created_at.desc(), models.Booking.start_time.desc())
         .limit(6)
         .all()
     )
 
-    engaged = occupied_slots + reserved_slots + pending_slots
+    engaged = occupied_slots + maintenance_slots
     data = {
         "role": current_user.role,
         "total_vehicles": total_vehicles,
         "occupied_slots": occupied_slots,
         "available_slots": available_slots,
-        "reserved_slots": reserved_slots,
-        "pending_slots": pending_slots,
         "maintenance_slots": maintenance_slots,
         "total_slots": total_slots,
-        "active_sessions": active_sessions,
-        "confirmed_bookings": confirmed_bookings,
-        "pending_verifications": pending_verifications,
+        "active_checked_in": active_checked_in,
         "total_bookings": db.query(models.Booking).count(),
         "occupancy_percent": round(engaged / total_slots * 100) if total_slots else 0,
-        "recent_sessions": [
-            {
-                "id": item.id,
-                "vehicle": item.vehicle.registration_number if item.vehicle else "Unknown Vehicle",
-                "owner": item.vehicle.owner_name if item.vehicle else "Unknown Owner",
-                "slot": item.slot.code if item.slot else "Unknown Slot",
-                "entry_time": format_utc_iso(item.entry_time),
-                "status": item.status,
-            }
-            for item in recent_sessions
-        ],
         "recent_bookings": [serialize_booking(b) for b in recent_bookings],
     }
 
     if current_user.role in (ROLE_MANAGER, ROLE_ADMIN):
-        s_rev = round(float(today_session_revenue or 0), 2)
-        b_rev = round(float(today_booking_revenue or 0), 2)
-        data["today_session_revenue"] = s_rev
-        data["today_booking_revenue"] = b_rev
-        data["today_revenue"] = round(s_rev + b_rev, 2)
+        data["today_revenue"] = round(float(today_booking_revenue or 0), 2)
 
     if current_user.role == ROLE_ADMIN:
         data["total_users"] = db.query(models.User).count()
@@ -229,18 +178,25 @@ def get_dashboard(
 
 
 # ---------------------------------------------------------------------------
-# Slots Management
+# Slots Management (Natural Sort; Admin-only Mutations)
 # ---------------------------------------------------------------------------
 
 
 @app.get("/api/slots", response_model=list[schemas.SlotOut], tags=["Slots"])
 def list_slots(
     slot_status: str | None = None,
+    start_time: datetime | None = None,
+    end_time: datetime | None = None,
     db: Session = Depends(get_db),
 ):
-    """List parking slots with live effective status (available/occupied/reserved/pending/maintenance)."""
-    slots = db.query(models.ParkingSlot).order_by(models.ParkingSlot.code).all()
-    status_map = get_effective_slot_statuses(db, slots)
+    """List parking slots in natural order with live or time-window status."""
+    slots = sorted(
+        db.query(models.ParkingSlot).all(),
+        key=lambda s: natural_slot_sort_key(s.code),
+    )
+    w_start = to_utc_naive(start_time) if start_time else None
+    w_end = to_utc_naive(end_time) if end_time else None
+    status_map = get_effective_slot_statuses(db, slots, w_start, w_end)
 
     results = []
     for s in slots:
@@ -267,10 +223,10 @@ def list_slots(
 )
 def create_slot(
     data: schemas.SlotCreate,
-    current_user: models.User = Depends(require_manager_or_admin),
+    current_user: models.User = Depends(require_admin),
     db: Session = Depends(get_db),
 ):
-    """Create a new parking slot (Manager or Admin)."""
+    """Create a new parking slot (Admin only)."""
     existing = db.query(models.ParkingSlot).filter(
         models.ParkingSlot.code == data.code
     ).first()
@@ -292,10 +248,10 @@ def create_slot(
 def update_slot(
     slot_id: int,
     data: schemas.SlotUpdate,
-    current_user: models.User = Depends(require_manager_or_admin),
+    current_user: models.User = Depends(require_admin),
     db: Session = Depends(get_db),
 ):
-    """Update parking slot details or availability status (Manager or Admin)."""
+    """Update parking slot details or status (Admin only)."""
     slot = db.get(models.ParkingSlot, slot_id)
     if not slot:
         raise HTTPException(404, "Parking slot not found.")
@@ -322,45 +278,6 @@ def update_slot(
             raise HTTPException(409, "Check out the parked vehicle before marking maintenance.")
         slot.status = data.status
 
-    db.commit()
-    db.refresh(slot)
-    return slot
-
-
-@app.patch(
-    "/api/slots/{slot_id}/status",
-    response_model=schemas.SlotOut,
-    tags=["Slots"],
-)
-def update_slot_status(
-    slot_id: int,
-    data: schemas.SlotStatusUpdate,
-    current_user: models.User = Depends(require_staff),
-    db: Session = Depends(get_db),
-):
-    """Mark a slot available or occupied (Attendant/Manager/Admin; maintenance for Manager/Admin)."""
-    slot = db.get(models.ParkingSlot, slot_id)
-    if not slot:
-        raise HTTPException(404, "Parking slot not found.")
-
-    if data.status == "maintenance" and current_user.role not in (ROLE_MANAGER, ROLE_ADMIN):
-        raise HTTPException(403, "Only Managers or Admins can place a slot under maintenance.")
-
-    if data.status == "available":
-        active_session = db.query(models.ParkingSession).filter(
-            models.ParkingSession.slot_id == slot.id,
-            models.ParkingSession.status == "active",
-        ).first()
-        if active_session:
-            raise HTTPException(
-                409,
-                "An active parking session is linked to this slot. Check out the vehicle first.",
-            )
-
-    if data.status == "maintenance" and slot.status == "occupied":
-        raise HTTPException(409, "Check out the parked vehicle before marking maintenance.")
-
-    slot.status = data.status
     db.commit()
     db.refresh(slot)
     return slot
@@ -398,396 +315,17 @@ def delete_slot(
 
 
 # ---------------------------------------------------------------------------
-# Vehicle Management
+# Attendant Operations: Walk-in Check-In + Payment & Check-Out
 # ---------------------------------------------------------------------------
 
 
-@app.get(
-    "/api/vehicles",
-    response_model=list[schemas.VehicleOut],
-    tags=["Vehicles"],
-)
-def list_vehicles(
-    search: str | None = None,
+@app.post("/api/attendant/walk-in", status_code=status.HTTP_201_CREATED, tags=["Attendant"])
+def attendant_walk_in_checkin(
+    data: schemas.WalkInCheckInCreate,
     current_user: models.User = Depends(require_staff),
     db: Session = Depends(get_db),
 ):
-    """List registered vehicles (Staff: Attendant, Manager, Admin)."""
-    query = db.query(models.Vehicle)
-    if search:
-        term = f"%{search.strip()}%"
-        query = query.filter(
-            models.Vehicle.registration_number.ilike(term)
-            | models.Vehicle.owner_name.ilike(term)
-        )
-    return query.order_by(models.Vehicle.id.desc()).all()
-
-
-@app.post(
-    "/api/vehicles",
-    response_model=schemas.VehicleOut,
-    status_code=status.HTTP_201_CREATED,
-    tags=["Vehicles"],
-)
-def create_vehicle(
-    data: schemas.VehicleCreate,
-    current_user: models.User = Depends(require_staff),
-    db: Session = Depends(get_db),
-):
-    """Register a vehicle (Staff: Attendant, Manager, Admin)."""
-    duplicate = db.query(models.Vehicle).filter(
-        models.Vehicle.registration_number == data.registration_number
-    ).first()
-    if duplicate:
-        raise HTTPException(409, "This vehicle is already registered.")
-
-    vehicle = models.Vehicle(**data.model_dump())
-    db.add(vehicle)
-    db.commit()
-    db.refresh(vehicle)
-    return vehicle
-
-
-@app.patch(
-    "/api/vehicles/{vehicle_id}",
-    response_model=schemas.VehicleOut,
-    tags=["Vehicles"],
-)
-def update_vehicle(
-    vehicle_id: int,
-    data: schemas.VehicleCreate,
-    current_user: models.User = Depends(require_manager_or_admin),
-    db: Session = Depends(get_db),
-):
-    """Update vehicle registration details (Manager or Admin)."""
-    vehicle = db.get(models.Vehicle, vehicle_id)
-    if not vehicle:
-        raise HTTPException(404, "Vehicle not found.")
-
-    duplicate = db.query(models.Vehicle).filter(
-        models.Vehicle.registration_number == data.registration_number,
-        models.Vehicle.id != vehicle_id,
-    ).first()
-    if duplicate:
-        raise HTTPException(409, "Registration number already exists.")
-
-    for field, value in data.model_dump().items():
-        setattr(vehicle, field, value)
-
-    db.commit()
-    db.refresh(vehicle)
-    return vehicle
-
-
-@app.delete(
-    "/api/vehicles/{vehicle_id}",
-    status_code=status.HTTP_204_NO_CONTENT,
-    tags=["Vehicles"],
-)
-def delete_vehicle(
-    vehicle_id: int,
-    current_user: models.User = Depends(require_admin),
-    db: Session = Depends(get_db),
-):
-    """Delete a vehicle record (Admin only)."""
-    vehicle = db.get(models.Vehicle, vehicle_id)
-    if not vehicle:
-        raise HTTPException(404, "Vehicle not found.")
-
-    has_history = db.query(models.ParkingSession).filter(
-        models.ParkingSession.vehicle_id == vehicle_id
-    ).first()
-    if has_history:
-        raise HTTPException(409, "This vehicle has parking history and cannot be deleted.")
-
-    db.delete(vehicle)
-    db.commit()
-
-
-# ---------------------------------------------------------------------------
-# Parking Check-In / Check-Out & Arrival Verification (Staff)
-# ---------------------------------------------------------------------------
-
-
-def _perform_check_in(
-    db: Session,
-    vehicle: models.Vehicle,
-    slot: models.ParkingSlot,
-    staff_user: models.User,
-    booking: models.Booking | None = None,
-) -> models.ParkingSession:
-    """Shared check-in routine used by walk-in check-in and booking arrival verification."""
-    if slot.status != "available":
-        raise HTTPException(409, f"Slot {slot.code} is currently {slot.status}.")
-
-    active_session = db.query(models.ParkingSession).filter(
-        models.ParkingSession.vehicle_id == vehicle.id,
-        models.ParkingSession.status == "active",
-    ).first()
-    if active_session:
-        raise HTTPException(409, "This vehicle already has an active parking session.")
-
-    now = utc_now()
-    # Check if another vehicle currently holds a blocking reservation on this slot
-    if booking is None:
-        blocking = db.query(models.Booking).filter(
-            models.Booking.slot_id == slot.id,
-            models.Booking.status.in_(BLOCKING_BOOKING_STATUSES),
-            models.Booking.start_time <= now + timedelta(minutes=15),
-            models.Booking.end_time > now,
-        ).first()
-        if blocking:
-            if blocking.status == BOOKING_PAYMENT_PENDING:
-                raise HTTPException(
-                    409,
-                    f"Slot {slot.code} has a booking pending payment verification. Verify payment first.",
-                )
-            if blocking.vehicle_number != vehicle.registration_number:
-                raise HTTPException(
-                    409,
-                    f"Slot {slot.code} is reserved for {blocking.vehicle_number}.",
-                )
-            booking = blocking
-
-    parking_session = models.ParkingSession(
-        vehicle_id=vehicle.id,
-        slot_id=slot.id,
-        booking_id=booking.id if booking else None,
-        checked_in_by_id=staff_user.id,
-        entry_time=now,
-    )
-    slot.status = "occupied"
-    if booking:
-        booking.status = BOOKING_CHECKED_IN
-        booking.checked_in_at = now
-
-    db.add(parking_session)
-    db.commit()
-    db.refresh(parking_session)
-    return parking_session
-
-
-@app.post("/api/check-in", tags=["Parking"])
-def check_in_vehicle(
-    vehicle_number: str,
-    slot_code: str,
-    current_user: models.User = Depends(require_staff),
-    db: Session = Depends(get_db),
-):
-    """Check in a registered vehicle into an available slot (Attendant, Manager, Admin)."""
-    try:
-        registration = schemas.clean_registration(vehicle_number)
-    except ValueError as error:
-        raise HTTPException(422, str(error)) from error
-
-    vehicle = db.query(models.Vehicle).filter(
-        models.Vehicle.registration_number == registration
-    ).first()
-    if not vehicle:
-        raise HTTPException(404, "Vehicle is not registered. Register it before check-in.")
-
-    slot = db.query(models.ParkingSlot).filter(
-        models.ParkingSlot.code == slot_code.strip().upper()
-    ).first()
-    if not slot:
-        raise HTTPException(404, "Parking slot not found.")
-
-    session = _perform_check_in(db, vehicle, slot, current_user)
-    return {
-        "message": "Vehicle checked in successfully.",
-        "session_id": session.id,
-        "slot": slot.code,
-        "booking_id": session.booking_id,
-    }
-
-
-@app.post("/api/bookings/{booking_id}/arrive", tags=["Parking"])
-def verify_booking_arrival(
-    booking_id: int,
-    current_user: models.User = Depends(require_staff),
-    db: Session = Depends(get_db),
-):
-    """Verify on-ground arrival of a confirmed paid booking and check the vehicle in."""
-    booking = db.query(models.Booking).options(joinedload(models.Booking.slot)).filter(
-        models.Booking.id == booking_id
-    ).first()
-    if not booking:
-        raise HTTPException(404, "Booking not found.")
-
-    if booking.status == BOOKING_PAYMENT_PENDING:
-        raise HTTPException(
-            409,
-            "Payment is still pending verification. A Manager or Admin must approve payment first.",
-        )
-    if booking.status != BOOKING_CONFIRMED:
-        raise HTTPException(
-            409,
-            f"Cannot verify arrival because booking status is '{booking.status}'.",
-        )
-
-    slot = booking.slot
-    if not slot:
-        raise HTTPException(404, "Associated parking slot not found.")
-
-    vehicle = db.query(models.Vehicle).filter(
-        models.Vehicle.registration_number == booking.vehicle_number
-    ).first()
-    if not vehicle:
-        vehicle = models.Vehicle(
-            registration_number=booking.vehicle_number,
-            owner_name=booking.customer_name,
-            phone=booking.customer_phone or "",
-            vehicle_type=slot.slot_type or "car",
-            user_id=booking.user_id,
-        )
-        db.add(vehicle)
-        db.flush()
-
-    session = _perform_check_in(db, vehicle, slot, current_user, booking=booking)
-    return {
-        "message": f"Arrival verified. {booking.vehicle_number} checked into Slot {slot.code}.",
-        "session_id": session.id,
-        "booking_id": booking.id,
-        "slot": slot.code,
-    }
-
-
-@app.post("/api/check-out/{session_id}", tags=["Parking"])
-def check_out_vehicle(
-    session_id: int,
-    current_user: models.User = Depends(require_staff),
-    db: Session = Depends(get_db),
-):
-    """Check out a vehicle using live pricing rates and release the slot."""
-    parking_session = (
-        db.query(models.ParkingSession)
-        .options(
-            joinedload(models.ParkingSession.slot),
-            joinedload(models.ParkingSession.vehicle),
-            joinedload(models.ParkingSession.booking),
-        )
-        .filter(models.ParkingSession.id == session_id)
-        .first()
-    )
-    if not parking_session:
-        raise HTTPException(404, "Parking session not found.")
-    if parking_session.status != "active":
-        raise HTTPException(409, "This parking session is already closed.")
-
-    now = utc_now()
-    vtype = (
-        parking_session.slot.slot_type
-        if parking_session.slot
-        else (parking_session.vehicle.vehicle_type if parking_session.vehicle else "car")
-    )
-
-    duration_hours, rate, base_amount = calculate_fee(
-        db, vtype, parking_session.entry_time, now
-    )
-
-    prepaid_amount = 0.0
-    if parking_session.booking and parking_session.booking.payment_status == PAYMENT_VERIFIED:
-        prepaid_amount = float(parking_session.booking.amount or 0)
-        # Charge only overstay beyond the booked duration
-        booked_end = to_utc_naive(parking_session.booking.end_time)
-        if booked_end and now > booked_end + timedelta(minutes=15):
-            _, _, overstay_fee = calculate_fee(db, vtype, booked_end, now)
-            amount_due = overstay_fee
-        else:
-            amount_due = 0.0
-        parking_session.booking.status = BOOKING_COMPLETED
-        parking_session.booking.checked_out_at = now
-    else:
-        amount_due = base_amount
-
-    parking_session.exit_time = now
-    parking_session.amount = amount_due
-    parking_session.status = "completed"
-
-    if parking_session.slot:
-        parking_session.slot.status = "available"
-
-    db.commit()
-
-    return {
-        "message": "Vehicle checked out successfully.",
-        "duration_hours": duration_hours,
-        "hourly_rate": rate,
-        "prepaid_amount": prepaid_amount,
-        "amount": amount_due,
-    }
-
-
-@app.get("/api/sessions", tags=["Parking"])
-def list_sessions(
-    session_status: str | None = None,
-    current_user: models.User = Depends(require_staff),
-    db: Session = Depends(get_db),
-):
-    """List parking sessions (Staff: Attendant, Manager, Admin)."""
-    query = db.query(models.ParkingSession).options(
-        joinedload(models.ParkingSession.vehicle),
-        joinedload(models.ParkingSession.slot),
-        joinedload(models.ParkingSession.checked_in_by),
-    )
-    if session_status:
-        query = query.filter(models.ParkingSession.status == session_status)
-
-    sessions = query.order_by(models.ParkingSession.entry_time.desc()).limit(150).all()
-    return [
-        {
-            "id": item.id,
-            "vehicle": item.vehicle.registration_number if item.vehicle else "Unknown Vehicle",
-            "owner": item.vehicle.owner_name if item.vehicle else "Unknown Owner",
-            "slot": item.slot.code if item.slot else "Unknown Slot",
-            "booking_id": item.booking_id,
-            "checked_in_by": item.checked_in_by.full_name if item.checked_in_by else None,
-            "entry_time": format_utc_iso(item.entry_time),
-            "exit_time": format_utc_iso(item.exit_time),
-            "amount": round(float(item.amount or 0), 2),
-            "status": item.status,
-        }
-        for item in sessions
-    ]
-
-
-# ---------------------------------------------------------------------------
-# Bookings & Pay-First Payment Verification
-# ---------------------------------------------------------------------------
-
-
-@app.get("/api/bookings", tags=["Bookings"])
-def list_bookings(
-    booking_status: str | None = Query(default=None, alias="status"),
-    current_user: models.User = Depends(require_staff),
-    db: Session = Depends(get_db),
-):
-    """List bookings (Staff view; supports filtering by status)."""
-    query = db.query(models.Booking).options(
-        joinedload(models.Booking.slot),
-        joinedload(models.Booking.verified_by),
-    )
-    if booking_status:
-        query = query.filter(models.Booking.status == booking_status)
-
-    bookings = query.order_by(
-        models.Booking.created_at.desc(),
-        models.Booking.start_time.desc(),
-    ).all()
-    return [serialize_booking(b) for b in bookings]
-
-
-@app.post(
-    "/api/bookings",
-    status_code=status.HTTP_201_CREATED,
-    tags=["Bookings"],
-)
-def create_booking(
-    data: schemas.BookingCreate,
-    current_user: models.User = Depends(require_manager_or_admin),
-    db: Session = Depends(get_db),
-):
-    """Create a booking from Manager/Admin workspace with strict double-booking checks."""
+    """Walk-in check-in + payment in one flow. Immediately marks slot occupied for the time slot."""
     start_utc = to_utc_naive(data.start_time)
     end_utc = to_utc_naive(data.end_time)
     now_utc = utc_now()
@@ -801,99 +339,113 @@ def create_booking(
 
     ensure_slot_bookable(db, slot, start_utc, end_utc)
 
+    # Auto-register or reuse vehicle without requiring a separate Add Vehicle step
     vehicle = db.query(models.Vehicle).filter(
         models.Vehicle.registration_number == data.vehicle_number
     ).first()
     if not vehicle:
-        raise HTTPException(404, "Register this vehicle before booking.")
+        vehicle = models.Vehicle(
+            registration_number=data.vehicle_number,
+            owner_name=f"Walk-in ({data.customer_phone})",
+            phone=data.customer_phone,
+            vehicle_type=slot.slot_type or "car",
+        )
+        db.add(vehicle)
+        db.flush()
+    else:
+        active_session = db.query(models.ParkingSession).filter(
+            models.ParkingSession.vehicle_id == vehicle.id,
+            models.ParkingSession.status == "active",
+        ).first()
+        if active_session:
+            raise HTTPException(409, "This vehicle already has an active check-in.")
+        if not vehicle.phone:
+            vehicle.phone = data.customer_phone
 
-    phone = (data.customer_phone or vehicle.phone or "").strip()
-    _, _, amount = calculate_fee(db, slot.slot_type, start_utc, end_utc)
-
-    is_confirmed = bool(data.auto_confirm)
     booking = models.Booking(
         vehicle_number=data.vehicle_number,
-        customer_name=data.customer_name,
-        customer_phone=phone,
+        customer_name=f"Walk-in ({data.customer_phone})",
+        customer_phone=data.customer_phone,
+        booking_type="walk_in",
         slot_id=slot.id,
         start_time=start_utc,
         end_time=end_utc,
-        status=BOOKING_CONFIRMED if is_confirmed else BOOKING_PAYMENT_PENDING,
-        amount=amount,
-        payment_status=PAYMENT_VERIFIED if is_confirmed else PAYMENT_PENDING,
+        status=BOOKING_CHECKED_IN,
+        amount=round(float(data.amount), 2),
+        payment_status=PAYMENT_VERIFIED,
         payment_method=data.payment_method,
-        payment_reference=data.payment_reference.strip() or ("DESK-" + utc_now().strftime("%H%M%S")),
+        payment_reference="",
         paid_at=now_utc,
-        verified_by_id=current_user.id if is_confirmed else None,
-        verified_at=now_utc if is_confirmed else None,
+        verified_by_id=current_user.id,
+        verified_at=now_utc,
+        checked_in_at=now_utc,
     )
     db.add(booking)
+    db.flush()
+
+    session = models.ParkingSession(
+        vehicle_id=vehicle.id,
+        slot_id=slot.id,
+        booking_id=booking.id,
+        checked_in_by_id=current_user.id,
+        entry_time=start_utc,
+        amount=round(float(data.amount), 2),
+        status="active",
+    )
+    db.add(session)
+
+    if start_utc <= now_utc + timedelta(minutes=15) and end_utc > now_utc:
+        slot.status = "occupied"
+
     db.commit()
     db.refresh(booking)
-    booking.slot = slot
-    booking.verified_by = current_user if is_confirmed else None
+    db.refresh(session)
 
     return {
-        "message": (
-            "Booking confirmed and slot locked."
-            if is_confirmed
-            else "Booking created and awaiting payment verification."
-        ),
+        "message": f"Walk-in checked in & paid (₹{booking.amount:.2f}). Slot {slot.code} is now occupied.",
         "booking_id": booking.id,
-        **serialize_booking(booking),
+        "session_id": session.id,
+        "vehicle_number": booking.vehicle_number,
+        "slot_code": slot.code,
+        "amount": booking.amount,
+        "payment_method": booking.payment_method,
     }
 
 
-@app.get("/api/payments", tags=["Payments"])
-def list_payments(
-    payment_status: str | None = None,
-    current_user: models.User = Depends(require_manager_or_admin),
+@app.get("/api/attendant/checkouts", tags=["Attendant"])
+def attendant_list_active_checkouts(
+    current_user: models.User = Depends(require_staff),
     db: Session = Depends(get_db),
 ):
-    """List booking payment records and summary totals (Manager or Admin)."""
-    all_bookings = (
+    """List currently checked-in vehicles (Vehicle Number + Slot Number) for check-out."""
+    active_bookings = (
         db.query(models.Booking)
-        .options(
-            joinedload(models.Booking.slot),
-            joinedload(models.Booking.verified_by),
-        )
-        .order_by(models.Booking.created_at.desc(), models.Booking.id.desc())
+        .options(joinedload(models.Booking.slot))
+        .filter(models.Booking.status == BOOKING_CHECKED_IN)
+        .order_by(models.Booking.start_time.asc())
         .all()
     )
-
-    pending_count = sum(1 for b in all_bookings if b.payment_status == PAYMENT_PENDING)
-    verified_revenue = round(
-        sum(float(b.amount or 0) for b in all_bookings if b.payment_status == PAYMENT_VERIFIED),
-        2,
-    )
-    rejected_count = sum(1 for b in all_bookings if b.payment_status == PAYMENT_REJECTED)
-    verified_count = sum(1 for b in all_bookings if b.payment_status == PAYMENT_VERIFIED)
-
-    filtered = [
-        b
-        for b in all_bookings
-        if not payment_status or b.payment_status == payment_status
+    return [
+        {
+            "booking_id": b.id,
+            "vehicle_number": b.vehicle_number,
+            "slot_id": b.slot_id,
+            "slot_code": b.slot.code if b.slot else f"Slot #{b.slot_id}",
+            "booking_type": b.booking_type or "pre_booked",
+            "start_time": format_utc_iso(b.start_time),
+            "end_time": format_utc_iso(b.end_time),
+        }
+        for b in active_bookings
     ]
 
-    return {
-        "summary": {
-            "pending_count": pending_count,
-            "verified_count": verified_count,
-            "rejected_count": rejected_count,
-            "verified_revenue": verified_revenue,
-            "total_records": len(all_bookings),
-        },
-        "payments": [serialize_booking(b) for b in filtered],
-    }
 
-
-@app.post("/api/bookings/{booking_id}/approve-payment", tags=["Payments"])
-def approve_booking_payment(
+@app.post("/api/attendant/checkout/{booking_id}", tags=["Attendant"])
+def attendant_checkout_booking(
     booking_id: int,
-    current_user: models.User = Depends(require_manager_or_admin),
+    current_user: models.User = Depends(require_staff),
     db: Session = Depends(get_db),
 ):
-    """Approve & verify customer payment, confirming and locking the slot."""
+    """Check out a vehicle (pre-booked or walk-in) and immediately free the slot."""
     booking = (
         db.query(models.Booking)
         .options(joinedload(models.Booking.slot))
@@ -901,105 +453,76 @@ def approve_booking_payment(
         .first()
     )
     if not booking:
-        raise HTTPException(404, "Booking not found.")
+        raise HTTPException(404, "Checked-in record not found.")
+    if booking.status != BOOKING_CHECKED_IN:
+        raise HTTPException(409, f"Cannot check out because status is '{booking.status}'.")
 
-    if booking.status != BOOKING_PAYMENT_PENDING:
-        raise HTTPException(
-            409,
-            f"Only bookings pending payment verification can be approved (current: '{booking.status}').",
-        )
+    now = utc_now()
+    booking.status = BOOKING_COMPLETED
+    booking.checked_out_at = now
+
+    linked_session = db.query(models.ParkingSession).filter(
+        models.ParkingSession.booking_id == booking.id,
+        models.ParkingSession.status == "active",
+    ).first()
+    if linked_session:
+        linked_session.exit_time = now
+        linked_session.status = "completed"
 
     slot = booking.slot
-    if not slot:
-        raise HTTPException(404, "Associated parking slot not found.")
+    if slot:
+        slot.status = "available"
 
-    # Double-check no conflicting confirmed booking slipped in
-    ensure_slot_bookable(
-        db,
-        slot,
-        to_utc_naive(booking.start_time),
-        to_utc_naive(booking.end_time),
-        exclude_booking_id=booking.id,
-    )
-
-    now = utc_now()
-    booking.status = BOOKING_CONFIRMED
-    booking.payment_status = PAYMENT_VERIFIED
-    booking.verified_by_id = current_user.id
-    booking.verified_at = now
-    booking.rejection_reason = ""
     db.commit()
-    db.refresh(booking)
-
     return {
-        "message": f"Payment verified! Booking #BK-{booking.id} confirmed and Slot {slot.code} locked.",
-        **serialize_booking(booking),
+        "message": f"Checked out {booking.vehicle_number} from Slot {slot.code if slot else booking.slot_id}. Slot is now available.",
+        "vehicle_number": booking.vehicle_number,
+        "slot_code": slot.code if slot else f"#{booking.slot_id}",
     }
-
-
-@app.post("/api/bookings/{booking_id}/reject-payment", tags=["Payments"])
-def reject_booking_payment(
-    booking_id: int,
-    payload: schemas.PaymentRejectRequest | None = None,
-    current_user: models.User = Depends(require_manager_or_admin),
-    db: Session = Depends(get_db),
-):
-    """Reject/fail a payment and automatically release the slot for others."""
-    booking = (
-        db.query(models.Booking)
-        .options(joinedload(models.Booking.slot))
-        .filter(models.Booking.id == booking_id)
-        .first()
-    )
-    if not booking:
-        raise HTTPException(404, "Booking not found.")
-
-    if booking.status != BOOKING_PAYMENT_PENDING:
-        raise HTTPException(
-            409,
-            f"Only bookings pending payment verification can be rejected (current: '{booking.status}').",
-        )
-
-    now = utc_now()
-    reason = (payload.reason.strip() if payload and payload.reason else "") or "Payment could not be verified."
-    booking.status = BOOKING_PAYMENT_REJECTED
-    booking.payment_status = PAYMENT_REJECTED
-    booking.verified_by_id = current_user.id
-    booking.verified_at = now
-    booking.rejection_reason = reason
-    db.commit()
-    db.refresh(booking)
-
-    slot_code = booking.slot.code if booking.slot else f"#{booking.slot_id}"
-    return {
-        "message": f"Payment rejected. Slot {slot_code} has been automatically released.",
-        **serialize_booking(booking),
-    }
-
-
-@app.post("/api/bookings/{booking_id}/cancel", tags=["Bookings"])
-@app.delete("/api/bookings/{booking_id}", tags=["Bookings"])
-def cancel_booking_staff(
-    booking_id: int,
-    current_user: models.User = Depends(require_manager_or_admin),
-    db: Session = Depends(get_db),
-):
-    """Cancel or release a reservation (Manager or Admin)."""
-    booking = db.get(models.Booking, booking_id)
-    if not booking:
-        raise HTTPException(404, "Booking not found.")
-
-    if booking.status == BOOKING_CHECKED_IN:
-        raise HTTPException(409, "Check out the parked vehicle before cancelling this booking.")
-
-    booking.status = BOOKING_CANCELLED
-    booking.payment_status = PAYMENT_CANCELLED
-    db.commit()
-    return {"message": "Booking cancelled and slot released."}
 
 
 # ---------------------------------------------------------------------------
-# Admin User & Role Management + Payment Reports
+# Manager View: Booked Customers & Payments Received (Read-Only)
+# ---------------------------------------------------------------------------
+
+
+@app.get("/api/manager/bookings", tags=["Manager"])
+def manager_list_bookings(
+    booking_type: str | None = None,
+    payment_method: str | None = None,
+    current_user: models.User = Depends(require_manager_or_admin),
+    db: Session = Depends(get_db),
+):
+    """List all booked customers (pre-booked & walk-in) with payment amount and mode."""
+    query = db.query(models.Booking).options(joinedload(models.Booking.slot))
+    if booking_type:
+        query = query.filter(models.Booking.booking_type == booking_type.strip().lower())
+    if payment_method:
+        query = query.filter(models.Booking.payment_method == payment_method.strip().lower())
+
+    bookings = query.order_by(
+        models.Booking.created_at.desc(),
+        models.Booking.id.desc(),
+    ).all()
+
+    total_received = round(
+        sum(float(b.amount or 0) for b in bookings if b.payment_status == PAYMENT_VERIFIED),
+        2,
+    )
+
+    return {
+        "summary": {
+            "total_bookings": len(bookings),
+            "pre_booked_count": sum(1 for b in bookings if (b.booking_type or "pre_booked") == "pre_booked"),
+            "walk_in_count": sum(1 for b in bookings if b.booking_type == "walk_in"),
+            "total_received": total_received,
+        },
+        "bookings": [serialize_booking(b) for b in bookings],
+    }
+
+
+# ---------------------------------------------------------------------------
+# Admin User & Role Management + Reports
 # ---------------------------------------------------------------------------
 
 
@@ -1109,45 +632,40 @@ def admin_payment_reports(
     current_user: models.User = Depends(require_admin),
     db: Session = Depends(get_db),
 ):
-    """Comprehensive revenue and payment analytics across bookings and walk-in sessions."""
+    """Comprehensive revenue and payment analytics across pre-booked & walk-in bookings."""
     bookings = (
         db.query(models.Booking)
-        .options(joinedload(models.Booking.slot), joinedload(models.Booking.verified_by))
+        .options(joinedload(models.Booking.slot))
+        .order_by(models.Booking.created_at.desc(), models.Booking.id.desc())
         .all()
     )
-    completed_sessions = db.query(models.ParkingSession).filter(
-        models.ParkingSession.status == "completed"
-    ).all()
 
-    booking_verified_rev = round(
-        sum(float(b.amount or 0) for b in bookings if b.payment_status == PAYMENT_VERIFIED),
+    paid_bookings = [b for b in bookings if b.payment_status == PAYMENT_VERIFIED]
+    total_revenue = round(sum(float(b.amount or 0) for b in paid_bookings), 2)
+    pre_booked_rev = round(
+        sum(float(b.amount or 0) for b in paid_bookings if (b.booking_type or "pre_booked") == "pre_booked"),
         2,
     )
-    booking_pending_amt = round(
-        sum(float(b.amount or 0) for b in bookings if b.payment_status == PAYMENT_PENDING),
+    walk_in_rev = round(
+        sum(float(b.amount or 0) for b in paid_bookings if b.booking_type == "walk_in"),
         2,
     )
-    session_rev = round(sum(float(s.amount or 0) for s in completed_sessions), 2)
 
     by_method: dict[str, float] = {}
-    for b in bookings:
-        if b.payment_status == PAYMENT_VERIFIED:
-            m = (b.payment_method or "upi").upper()
-            by_method[m] = round(by_method.get(m, 0.0) + float(b.amount or 0), 2)
+    for b in paid_bookings:
+        m = (b.payment_method or "upi").upper()
+        by_method[m] = round(by_method.get(m, 0.0) + float(b.amount or 0), 2)
 
     return {
-        "total_revenue": round(booking_verified_rev + session_rev, 2),
-        "booking_verified_revenue": booking_verified_rev,
-        "booking_pending_amount": booking_pending_amt,
-        "walk_in_session_revenue": session_rev,
+        "total_revenue": total_revenue,
+        "pre_booked_revenue": pre_booked_rev,
+        "walk_in_revenue": walk_in_rev,
         "revenue_by_method": by_method,
         "counts": {
             "total_bookings": len(bookings),
-            "pending_verification": sum(1 for b in bookings if b.payment_status == PAYMENT_PENDING),
-            "verified": sum(1 for b in bookings if b.payment_status == PAYMENT_VERIFIED),
-            "rejected": sum(1 for b in bookings if b.payment_status == PAYMENT_REJECTED),
-            "cancelled": sum(1 for b in bookings if b.payment_status == PAYMENT_CANCELLED),
-            "completed_sessions": len(completed_sessions),
+            "checked_in": sum(1 for b in bookings if b.status == BOOKING_CHECKED_IN),
+            "completed": sum(1 for b in bookings if b.status == BOOKING_COMPLETED),
+            "cancelled": sum(1 for b in bookings if b.status == BOOKING_CANCELLED),
         },
         "transactions": [serialize_booking(b) for b in bookings],
     }
@@ -1194,7 +712,6 @@ def workspace_page():
     return FileResponse("frontend/index.html")
 
 
-# Mount static files (styles.css, app.js, HTML)
 app.mount(
     "/",
     StaticFiles(directory="frontend", html=True),

@@ -1,5 +1,6 @@
 """Shared domain logic for slot availability, double-booking prevention, and pricing."""
 
+import re
 from datetime import datetime, timedelta
 
 from fastapi import HTTPException, status
@@ -10,7 +11,6 @@ from .models import (
     BLOCKING_BOOKING_STATUSES,
     BOOKING_CHECKED_IN,
     BOOKING_CONFIRMED,
-    BOOKING_PAYMENT_PENDING,
     Booking,
     ParkingSlot,
     PricingRate,
@@ -22,6 +22,15 @@ FALLBACK_RATES = {
     "suv": 50.0,
     "other": 30.0,
 }
+
+
+def natural_slot_sort_key(code: str) -> tuple[str, int, str]:
+    """Sort slot codes naturally: A1, A2, ..., A9, A10, B1, B2."""
+    cleaned = (code or "").strip().upper()
+    m = re.match(r"^([A-Z]+)-?(\d+)$", cleaned)
+    if m:
+        return (m.group(1), int(m.group(2)), cleaned)
+    return (cleaned, 0, cleaned)
 
 
 def get_hourly_rate(db: Session, vehicle_type: str | None) -> float:
@@ -87,10 +96,9 @@ def get_effective_slot_statuses(
         .all()
     )
 
-    confirmed_ids = {
+    occupied_by_booking_ids = {
         sid for sid, st in blocking if st in (BOOKING_CONFIRMED, BOOKING_CHECKED_IN)
     }
-    pending_ids = {sid for sid, st in blocking if st == BOOKING_PAYMENT_PENDING}
 
     overlaps_now = check_start <= now + timedelta(minutes=15) and check_end >= now
 
@@ -100,10 +108,9 @@ def get_effective_slot_statuses(
             result[s.id] = "maintenance"
         elif s.status == "occupied" and (not window_start or overlaps_now):
             result[s.id] = "occupied"
-        elif s.id in confirmed_ids:
-            result[s.id] = "reserved"
-        elif s.id in pending_ids:
-            result[s.id] = "pending"
+        elif s.id in occupied_by_booking_ids:
+            # Booked slots are treated as already checked-in & occupied for their time slot
+            result[s.id] = "occupied"
         else:
             result[s.id] = "available"
     return result
@@ -142,15 +149,10 @@ def ensure_slot_bookable(
 
     conflict = query.first()
     if conflict:
-        reason_label = (
-            "pending payment verification"
-            if conflict.status == BOOKING_PAYMENT_PENDING
-            else "already reserved"
-        )
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail=(
-                f"Slot {slot.code} is {reason_label} for an overlapping period "
+                f"Slot {slot.code} is already occupied/booked for an overlapping period "
                 f"({format_utc_iso(conflict.start_time)} to {format_utc_iso(conflict.end_time)}). "
                 "Please choose another slot or time."
             ),
@@ -164,6 +166,7 @@ def serialize_booking(b: Booking) -> dict:
         "vehicle_number": b.vehicle_number,
         "customer_name": b.customer_name,
         "customer_phone": b.customer_phone or "",
+        "booking_type": b.booking_type or "pre_booked",
         "slot_id": b.slot_id,
         "slot_code": b.slot.code if b.slot else f"Slot #{b.slot_id}",
         "slot_type": b.slot.slot_type if b.slot else "car",
@@ -171,13 +174,9 @@ def serialize_booking(b: Booking) -> dict:
         "end_time": format_utc_iso(b.end_time),
         "status": b.status,
         "amount": round(float(b.amount or 0), 2),
-        "payment_status": b.payment_status or "pending_verification",
+        "payment_status": b.payment_status or "paid_verified",
         "payment_method": b.payment_method or "upi",
-        "payment_reference": b.payment_reference or "",
         "paid_at": format_utc_iso(b.paid_at),
-        "verified_by_name": b.verified_by.full_name if b.verified_by else None,
-        "verified_at": format_utc_iso(b.verified_at),
-        "rejection_reason": b.rejection_reason or "",
         "checked_in_at": format_utc_iso(b.checked_in_at),
         "checked_out_at": format_utc_iso(b.checked_out_at),
         "created_at": format_utc_iso(b.created_at),

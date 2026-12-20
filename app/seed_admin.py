@@ -32,7 +32,7 @@ STAFF_ACCOUNTS = [
     },
     {
         "full_name": "Parking Attendant",
-        "email": "attendant@parkwise.com",
+        "email": "  ",
         "phone": "9876543230",
         "password": "Attendant@123",
         "role": ROLE_ATTENDANT,

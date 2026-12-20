@@ -621,6 +621,24 @@ select {
     display:inline-block
 }
 
+.slot-rows {
+    display:grid;
+    gap:10px
+}
+
+.slot-row-group {
+    display:grid;
+    gap:6px
+}
+
+.slot-row-label {
+    font-size:10px;
+    font-weight:800;
+    color:var(--muted);
+    letter-spacing:.6px;
+    text-transform:uppercase
+}
+
 .slot-grid {
     display:grid;
     grid-template-columns:repeat(10,

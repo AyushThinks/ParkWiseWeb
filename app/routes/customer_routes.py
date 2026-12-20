@@ -1,4 +1,4 @@
-"""Customer-facing routes: dashboard, slots, pay-first bookings, and profile management."""
+"""Customer-facing routes: dashboard, slots, direct instant bookings, and profile."""
 
 from datetime import datetime, timedelta
 
@@ -15,13 +15,13 @@ from ..auth import (
 )
 from ..database import get_db
 from ..models import (
-    BOOKING_CONFIRMED,
-    BOOKING_PAYMENT_PENDING,
-    BOOKING_PAYMENT_REJECTED,
     BOOKING_CANCELLED,
+    BOOKING_CHECKED_IN,
+    BOOKING_CONFIRMED,
     PAYMENT_CANCELLED,
-    PAYMENT_PENDING,
+    PAYMENT_VERIFIED,
     Booking,
+    ParkingSession,
     ParkingSlot,
     User,
     Vehicle,
@@ -36,6 +36,7 @@ from ..services import (
     calculate_fee,
     ensure_slot_bookable,
     get_effective_slot_statuses,
+    natural_slot_sort_key,
     serialize_booking,
 )
 
@@ -54,7 +55,10 @@ def customer_dashboard(
 ):
     """Return customer dashboard metrics with real-time slot availability."""
     now_utc = utc_now()
-    all_slots = db.query(ParkingSlot).order_by(ParkingSlot.code).all()
+    all_slots = sorted(
+        db.query(ParkingSlot).all(),
+        key=lambda s: natural_slot_sort_key(s.code),
+    )
     status_map = get_effective_slot_statuses(db, all_slots)
 
     effective_available = [s for s in all_slots if status_map[s.id] == "available"]
@@ -64,7 +68,7 @@ def customer_dashboard(
 
     user_bookings = (
         db.query(Booking)
-        .options(joinedload(Booking.slot), joinedload(Booking.verified_by))
+        .options(joinedload(Booking.slot))
         .filter(Booking.user_id == current_user.id)
         .order_by(Booking.created_at.desc(), Booking.start_time.desc())
         .all()
@@ -73,25 +77,17 @@ def customer_dashboard(
     upcoming_bookings = [
         b
         for b in user_bookings
-        if b.status in (BOOKING_CONFIRMED, BOOKING_PAYMENT_PENDING)
+        if b.status in (BOOKING_CONFIRMED, BOOKING_CHECKED_IN)
         and b.end_time >= now_utc - timedelta(minutes=5)
     ]
     upcoming_bookings.sort(key=lambda b: b.start_time)
-
-    pending_payments = sum(
-        1 for b in user_bookings if b.status == BOOKING_PAYMENT_PENDING
-    )
 
     def _activity_dict(b: Booking) -> dict:
         slot_code = b.slot.code if b.slot else f"Slot #{b.slot_id}"
         if b.status == BOOKING_CANCELLED:
             atype, desc = "cancellation", f"Cancelled booking #{b.id} for Slot {slot_code} ({b.vehicle_number})"
-        elif b.status == BOOKING_PAYMENT_REJECTED:
-            atype, desc = "cancellation", f"Payment rejected for Slot {slot_code} — slot released"
-        elif b.status == BOOKING_PAYMENT_PENDING:
-            atype, desc = "pending", f"Payment submitted for Slot {slot_code} — awaiting verification"
-        elif b.status == BOOKING_CONFIRMED:
-            atype, desc = "booking", f"Booking confirmed & locked for Slot {slot_code} ({b.vehicle_number})"
+        elif b.status == BOOKING_CHECKED_IN:
+            atype, desc = "booking", f"Booked & checked in: Slot {slot_code} ({b.vehicle_number})"
         else:
             atype, desc = "booking", f"Slot {slot_code} ({b.vehicle_number}) — {b.status.replace('_', ' ')}"
         return {
@@ -112,14 +108,13 @@ def customer_dashboard(
         "available_bike": available_bike,
         "available_suv": available_suv,
         "total_bookings": len(user_bookings),
-        "pending_payments": pending_payments,
         "upcoming_bookings": [serialize_booking(b) for b in upcoming_bookings[:5]],
         "recent_activity": [_activity_dict(b) for b in user_bookings[:6]],
     }
 
 
 # ---------------------------------------------------------------------------
-# Slots (Read-only view with real-time or time-window availability)
+# Slots (Read-only view with natural sorting and time-window availability)
 # ---------------------------------------------------------------------------
 
 
@@ -133,7 +128,7 @@ def customer_list_slots(
     current_user: User = Depends(require_customer),
     db: Session = Depends(get_db),
 ):
-    """Return parking slots with live or selected-window availability."""
+    """Return parking slots in natural order with live or selected-window availability."""
     query = db.query(ParkingSlot)
 
     if slot_type:
@@ -145,7 +140,7 @@ def customer_list_slots(
             ParkingSlot.code.ilike(term) | ParkingSlot.zone.ilike(term)
         )
 
-    slots = query.order_by(ParkingSlot.code).all()
+    slots = sorted(query.all(), key=lambda s: natural_slot_sort_key(s.code))
     w_start = to_utc_naive(start_time) if start_time else None
     w_end = to_utc_naive(end_time) if end_time else None
     if (w_start and not w_end) or (w_end and not w_start):
@@ -175,7 +170,7 @@ def customer_list_slots(
 
 
 # ---------------------------------------------------------------------------
-# Pay-First Bookings
+# Direct Pay & Auto Check-In Bookings
 # ---------------------------------------------------------------------------
 
 
@@ -187,7 +182,7 @@ def customer_list_bookings(
     """Return bookings belonging to the authenticated customer."""
     bookings = (
         db.query(Booking)
-        .options(joinedload(Booking.slot), joinedload(Booking.verified_by))
+        .options(joinedload(Booking.slot))
         .filter(Booking.user_id == current_user.id)
         .order_by(Booking.created_at.desc(), Booking.start_time.desc())
         .all()
@@ -201,7 +196,7 @@ def customer_create_booking(
     current_user: User = Depends(require_customer),
     db: Session = Depends(get_db),
 ):
-    """Submit a pay-first booking. Moves to 'payment_verification_pending' and holds slot."""
+    """Direct pay-and-book: immediately confirms, locks slot, and marks customer checked-in."""
     start_utc = to_utc_naive(data.start_time)
     end_utc = to_utc_naive(data.end_time)
     now_utc = utc_now()
@@ -225,7 +220,7 @@ def customer_create_booking(
             detail="Selected parking slot was not found.",
         )
 
-    # Strict double-booking prevention (checks occupied, maintenance, confirmed, and pending payments)
+    # Strict double-booking prevention
     ensure_slot_bookable(db, slot, start_utc, end_utc)
 
     # Auto-fill phone number from saved user profile if not supplied
@@ -238,7 +233,6 @@ def customer_create_booking(
 
     _, _, amount = calculate_fee(db, slot.slot_type, start_utc, end_utc)
 
-    # Save phone back to profile if user didn't have one stored yet
     if not current_user.phone and customer_phone:
         current_user.phone = customer_phone
 
@@ -254,6 +248,7 @@ def customer_create_booking(
             user_id=current_user.id,
         )
         db.add(vehicle)
+        db.flush()
     else:
         if vehicle.user_id is None:
             vehicle.user_id = current_user.id
@@ -264,26 +259,44 @@ def customer_create_booking(
         vehicle_number=data.vehicle_number,
         customer_name=current_user.full_name,
         customer_phone=customer_phone,
+        booking_type="pre_booked",
         slot_id=slot.id,
         start_time=start_utc,
         end_time=end_utc,
-        status=BOOKING_PAYMENT_PENDING,
+        status=BOOKING_CHECKED_IN,
         user_id=current_user.id,
         amount=amount,
-        payment_status=PAYMENT_PENDING,
+        payment_status=PAYMENT_VERIFIED,
         payment_method=data.payment_method,
-        payment_reference=data.payment_reference.strip(),
+        payment_reference="",
         paid_at=now_utc,
+        verified_at=now_utc,
+        checked_in_at=now_utc,
     )
     db.add(booking)
+    db.flush()
+
+    # Create linked active ParkingSession so Attendant Check-Out can release the slot when leaving
+    session = ParkingSession(
+        vehicle_id=vehicle.id,
+        slot_id=slot.id,
+        booking_id=booking.id,
+        entry_time=start_utc,
+        amount=amount,
+        status="active",
+    )
+    db.add(session)
+
+    # If the booked window covers right now, mark physical slot occupied immediately
+    if start_utc <= now_utc + timedelta(minutes=15) and end_utc > now_utc:
+        slot.status = "occupied"
+
     db.commit()
     db.refresh(booking)
     booking.slot = slot
 
     return {
-        "message": (
-            f"Payment recorded (₹{amount:.2f}). Booking is now pending Manager/Admin verification."
-        ),
+        "message": f"Payment successful (₹{amount:.2f})! Slot {slot.code} is confirmed and checked in.",
         "booking_id": booking.id,
         **serialize_booking(booking),
     }
@@ -295,7 +308,7 @@ def customer_cancel_booking(
     current_user: User = Depends(require_customer),
     db: Session = Depends(get_db),
 ):
-    """Cancel a pending or upcoming confirmed booking owned by the current customer."""
+    """Cancel an upcoming booking owned by the current customer and release the slot."""
     booking = db.get(Booking, booking_id)
     if not booking or booking.user_id != current_user.id:
         raise HTTPException(
@@ -303,21 +316,38 @@ def customer_cancel_booking(
             detail="Booking not found or not owned by your account.",
         )
 
-    if booking.status not in (BOOKING_PAYMENT_PENDING, BOOKING_CONFIRMED):
+    if booking.status not in (BOOKING_CONFIRMED, BOOKING_CHECKED_IN):
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail=f"This booking cannot be cancelled because its status is '{booking.status}'.",
         )
 
     now_utc = utc_now()
-    if booking.status == BOOKING_CONFIRMED and to_utc_naive(booking.start_time) <= now_utc:
+    if to_utc_naive(booking.start_time) <= now_utc:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
-            detail="Cannot cancel a confirmed booking that has already started.",
+            detail="Cannot cancel a booking that has already started.",
         )
 
     booking.status = BOOKING_CANCELLED
     booking.payment_status = PAYMENT_CANCELLED
+
+    linked_session = db.query(ParkingSession).filter(
+        ParkingSession.booking_id == booking.id,
+        ParkingSession.status == "active",
+    ).first()
+    if linked_session:
+        linked_session.status = "cancelled"
+
+    slot = db.get(ParkingSlot, booking.slot_id)
+    if slot and slot.status == "occupied":
+        other_active = db.query(ParkingSession).filter(
+            ParkingSession.slot_id == slot.id,
+            ParkingSession.status == "active",
+        ).first()
+        if not other_active:
+            slot.status = "available"
+
     db.commit()
     return {"message": "Booking cancelled and slot released."}
 

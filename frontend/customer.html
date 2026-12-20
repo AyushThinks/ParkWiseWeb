@@ -661,6 +661,24 @@
             display: inline-block;
         }
 
+        .slot-rows {
+            display: grid;
+            gap: 10px;
+        }
+
+        .slot-row-group {
+            display: grid;
+            gap: 6px;
+        }
+
+        .slot-row-label {
+            font-size: 10px;
+            font-weight: 800;
+            color: var(--muted);
+            letter-spacing: 0.6px;
+            text-transform: uppercase;
+        }
+
         .slot-grid {
             display: grid;
             grid-template-columns: repeat(8, 1fr);
@@ -1317,13 +1335,71 @@
         let availableSlots = [];
 
         const BOOKING_STATUS_META = {
-            payment_verification_pending: { label: 'Payment Verification Pending', pill: 'amber' },
-            confirmed: { label: 'Confirmed & Locked', pill: 'green' },
-            checked_in: { label: 'Checked In', pill: 'blue' },
+            confirmed: { label: 'Confirmed & Checked In', pill: 'green' },
+            checked_in: { label: 'Confirmed & Checked In', pill: 'green' },
             completed: { label: 'Completed', pill: 'blue' },
-            payment_rejected: { label: 'Payment Rejected', pill: 'red' },
             cancelled: { label: 'Cancelled', pill: 'red' }
         };
+
+        function formatVehicleNumber(val) {
+            const compact = String(val || '').replace(/[\s-]+/g, '').toUpperCase();
+            const m = compact.match(/^([A-Z]{2})(\d{1,2})([A-Z]{1,3})(\d{1,4})$/);
+            if (m) return `${m[1]} ${m[2]} ${m[3]} ${m[4]}`;
+            return compact;
+        }
+
+        function isValidVehicleNumber(val) {
+            const compact = String(val || '').replace(/[\s-]+/g, '').toUpperCase();
+            return /^[A-Z]{2}\d{1,2}[A-Z]{1,3}\d{1,4}$/.test(compact);
+        }
+
+        function naturalSlotCompare(a, b) {
+            const parse = (code) => {
+                const c = String(code || '').trim().toUpperCase();
+                const m = c.match(/^([A-Z]+)-?(\d+)$/);
+                return m ? [m[1], parseInt(m[2], 10), c] : [c, 0, c];
+            };
+            const [pa, na, ca] = parse(a.code);
+            const [pb, nb, cb] = parse(b.code);
+            if (pa !== pb) return pa.localeCompare(pb);
+            if (na !== nb) return na - nb;
+            return ca.localeCompare(cb);
+        }
+
+        function renderGroupedSlotRows(slots) {
+            if (!slots || slots.length === 0) {
+                return '<div class="empty">No slots match your filters.</div>';
+            }
+            const sorted = [...slots].sort(naturalSlotCompare);
+            const groups = {};
+            sorted.forEach(s => {
+                const m = String(s.code || '').trim().toUpperCase().match(/^([A-Z]+)/);
+                const prefix = m ? m[1] : 'OTHER';
+                if (!groups[prefix]) groups[prefix] = [];
+                groups[prefix].push(s);
+            });
+            return `<div class="slot-rows">${Object.entries(groups).map(([prefix, list]) => `
+                <div class="slot-row-group">
+                    <div class="slot-row-label">Row ${escapeHtml(prefix)}</div>
+                    <div class="slot-grid">
+                        ${list.map(s => `
+                            <button
+                                class="slot ${s.status}"
+                                title="${escapeHtml(s.zone || '')} · ${escapeHtml(s.slot_type)} · ${s.status}"
+                                onclick="${s.status === 'available'
+                                    ? `openBookingModal(${s.id}, '${escapeHtml(s.code)}', '${escapeHtml(s.slot_type)}')`
+                                    : `toast('Slot ${escapeHtml(s.code)} is currently ${s.status}.')`
+                                }"
+                            >
+                                ${escapeHtml(s.code)}
+                                <br>
+                                <small>${s.slot_type}</small>
+                            </button>
+                        `).join('')}
+                    </div>
+                </div>
+            `).join('')}</div>`;
+        }
 
         const money = (n) => '₹' + Number(n || 0).toLocaleString('en-IN', { maximumFractionDigits: 2 });
 
@@ -1632,7 +1708,7 @@
                         '▦',
                         totalBookings,
                         'My Total Bookings',
-                        pendingPayments > 0 ? `${pendingPayments} awaiting payment check` : 'All your reservations',
+                        'Instant confirmed reservations',
                         '#fff2e5',
                         '#e89a32'
                     )}
@@ -1751,8 +1827,6 @@
                                 <option value="">All Statuses</option>
                                 <option value="available">Available</option>
                                 <option value="occupied">Occupied</option>
-                                <option value="reserved">Reserved</option>
-                                <option value="pending">Pending Verification</option>
                                 <option value="maintenance">Maintenance</option>
                             </select>
                             <button class="secondary-btn" id="refreshSlotsBtn" type="button" style="padding:9px 13px;font-size:12px">
@@ -1766,18 +1840,12 @@
                             <span>
                                 <i style="background:#8065ed"></i> Occupied
                             </span>
-                            <span>
-                                <i style="background:#e8b04b"></i> Reserved
-                            </span>
-                            <span>
-                                <i style="background:#f59e0b"></i> Pending
-                            </span>
                         </div>
                     </div>
 
-                    <!-- Slot Grid -->
-                    <div class="slot-grid" id="slotGrid">
-                        ${renderSlotButtons(slots)}
+                    <!-- Slot Grid (Grouped by Letter Prefix Row) -->
+                    <div id="slotGrid">
+                        ${renderGroupedSlotRows(slots)}
                     </div>
 
                     <div style="margin-top:14px;text-align:center">
@@ -1801,7 +1869,7 @@
                     return matchSearch && matchType && matchStatus;
                 });
 
-                $('#slotGrid').innerHTML = renderSlotButtons(filtered);
+                $('#slotGrid').innerHTML = renderGroupedSlotRows(filtered);
                 const filteredAvailable = filtered.filter(s => s.status === 'available').length;
                 $('#slotCount').textContent =
                     `${filtered.length} total slots · ${filteredAvailable} available`;
@@ -1813,33 +1881,6 @@
             $('#refreshSlotsBtn').addEventListener('click', () => renderSlots(root));
         }
 
-        /**
-         * Render the slot button grid HTML
-         */
-        function renderSlotButtons(slots) {
-            if (!slots || slots.length === 0) {
-                return '<div class="empty" style="grid-column:1/-1">No slots match your filters.</div>';
-            }
-
-            return slots.map(s => `
-                <button
-                    class="slot ${s.status}"
-                    title="${escapeHtml(s.zone || '')} · ${escapeHtml(s.slot_type)} · ${s.status}"
-                    onclick="${s.status === 'available'
-                        ? `openBookingModal(${s.id}, '${escapeHtml(s.code)}', '${escapeHtml(s.slot_type)}')`
-                        : `toast('This slot is currently ${s.status}.')`
-                    }"
-                >
-                    ${escapeHtml(s.code)}
-                    <br>
-                    <small>${s.slot_type}</small>
-                </button>
-            `).join('');
-        }
-
-        /**
-         * Open booking modal pre-filled with selected slot
-         */
         function openBookingModal(slotId, slotCode, slotType) {
             $('#modalTitle').textContent = `Pay & Book Slot ${slotCode}`;
             const startVal = nowLocal();
@@ -1858,10 +1899,9 @@
                     <input
                         name="vehicle_number"
                         type="text"
-                        placeholder="e.g. DL10AB1234"
+                        placeholder="e.g. DL 01 AB 1234"
                         required
-                        pattern="(?=.*[A-Za-z])(?=.*[0-9])[A-Za-z0-9 -]{6,20}"
-                        title="Use 6–20 letters and digits, e.g. DL10AB1234"
+                        title="Standard format e.g. DL 01 AB 1234"
                         autofocus
                     >
                 </div>
@@ -1884,7 +1924,6 @@
                         name="start_time"
                         type="datetime-local"
                         value="${startVal}"
-                        min="${startVal}"
                         required
                     >
                 </div>
@@ -1894,11 +1933,10 @@
                         name="end_time"
                         type="datetime-local"
                         value="${endVal}"
-                        min="${startVal}"
                         required
                     >
                 </div>
-                <div class="field">
+                <div class="field full">
                     <label>Payment Method</label>
                     <select name="payment_method" required>
                         <option value="upi">UPI</option>
@@ -1907,30 +1945,24 @@
                         <option value="wallet">Wallet</option>
                     </select>
                 </div>
-                <div class="field">
-                    <label>Payment Ref / Txn ID</label>
-                    <input
-                        name="payment_reference"
-                        type="text"
-                        placeholder="e.g. UPI984512345"
-                        required
-                        minlength="4"
-                        maxlength="80"
-                    >
-                </div>
                 <div class="field full">
                     <div class="booking-summary">
                         <div class="summary-row">
-                            <span class="label">Payable First (Rate × Hours)</span>
+                            <span class="label">Total Payable</span>
                             <span class="value" id="modalPayAmount">${money(est0.amount)}</span>
                         </div>
                         <div class="summary-row">
-                            <span class="label">Flow</span>
-                            <span class="value">Pay → Pending Verification → Confirmed & Locked</span>
+                            <span class="label">Confirmation</span>
+                            <span class="value">Instant confirm & auto checked-in for time slot</span>
                         </div>
                     </div>
                 </div>
             `;
+
+            const vehicleInput = $('#modalFields [name="vehicle_number"]');
+            vehicleInput.addEventListener('blur', () => {
+                vehicleInput.value = formatVehicleNumber(vehicleInput.value);
+            });
 
             const startInput = $('#modalFields [name="start_time"]');
             const endInput = $('#modalFields [name="end_time"]');
@@ -1938,7 +1970,7 @@
             const updateModalAmount = () => {
                 const est = estimateAmount(slotType, startInput.value, endInput.value);
                 $('#modalPayAmount').textContent = est.amount > 0 ? money(est.amount) : 'Invalid range';
-                submitBtn.textContent = est.amount > 0 ? `Pay ${money(est.amount)} & Submit` : 'Submit Booking';
+                submitBtn.textContent = est.amount > 0 ? `Pay ${money(est.amount)} & Confirm` : 'Pay & Confirm';
             };
             startInput.addEventListener('change', () => {
                 endInput.min = startInput.value;
@@ -1956,7 +1988,11 @@
                 e.preventDefault();
                 const fd = new FormData(e.target);
                 const data = Object.fromEntries(fd.entries());
-                const vehicleNumber = (data.vehicle_number || '').trim().toUpperCase();
+                const vehicleNumber = formatVehicleNumber(data.vehicle_number);
+                if (!isValidVehicleNumber(vehicleNumber)) {
+                    toast('Enter a valid vehicle number (e.g. DL 01 AB 1234).');
+                    return;
+                }
                 const startDt = new Date(data.start_time);
                 const endDt = new Date(data.end_time);
 
@@ -1970,7 +2006,7 @@
                 }
 
                 submitBtn.disabled = true;
-                submitBtn.textContent = 'Submitting Payment…';
+                submitBtn.textContent = 'Processing Payment…';
 
                 try {
                     const res = await request('/customer/bookings', {
@@ -1981,15 +2017,14 @@
                             slot_id: Number(data.slot_id),
                             start_time: startDt.toISOString(),
                             end_time: endDt.toISOString(),
-                            payment_method: data.payment_method,
-                            payment_reference: (data.payment_reference || '').trim()
+                            payment_method: data.payment_method
                         })
                     });
                     if (customerProfile && !customerProfile.phone && data.customer_phone) {
                         customerProfile.phone = data.customer_phone.trim();
                     }
                     $('#modal').classList.remove('show');
-                    toast(res.message || 'Payment submitted! Pending Manager/Admin verification.');
+                    toast(res.message || 'Booking confirmed & checked in!');
                     setPage('bookings');
                 } catch (err) {
                     toast(err.message);
@@ -2032,11 +2067,10 @@
                                 <input
                                     name="vehicle_number"
                                     type="text"
-                                    placeholder="e.g. DL10AB1234"
+                                    placeholder="e.g. DL 01 AB 1234"
                                     required
                                     id="bfVehicle"
-                                    pattern="(?=.*[A-Za-z])(?=.*[0-9])[A-Za-z0-9 -]{6,20}"
-                                    title="Use 6–20 letters and digits, e.g. DL10AB1234"
+                                    title="Standard format e.g. DL 01 AB 1234"
                                 >
                             </div>
 
@@ -2066,7 +2100,6 @@
                                     required
                                     id="bfStart"
                                     value="${defaultStart}"
-                                    min="${defaultStart}"
                                 >
                             </div>
 
@@ -2079,7 +2112,6 @@
                                     required
                                     id="bfEnd"
                                     value="${defaultEnd}"
-                                    min="${defaultStart}"
                                 >
                             </div>
 
@@ -2097,8 +2129,8 @@
                             </div>
 
                             <!-- Payment Method -->
-                            <div class="field">
-                                <label>Payment Method (Pay First)</label>
+                            <div class="field full">
+                                <label>Payment Method</label>
                                 <select name="payment_method" id="bfPayMethod" required>
                                     <option value="upi">UPI</option>
                                     <option value="card">Credit / Debit Card</option>
@@ -2106,26 +2138,12 @@
                                     <option value="wallet">Wallet</option>
                                 </select>
                             </div>
-
-                            <!-- Transaction Reference -->
-                            <div class="field">
-                                <label>Payment Reference / Txn ID</label>
-                                <input
-                                    name="payment_reference"
-                                    type="text"
-                                    id="bfPayRef"
-                                    placeholder="e.g. UPI984512345"
-                                    required
-                                    minlength="4"
-                                    maxlength="80"
-                                >
-                            </div>
                         </div>
 
                         <!-- Booking Summary -->
                         <div class="booking-summary" id="bookingSummary" style="margin-top:20px">
                             <div style="font-weight:700;margin-bottom:10px;font-size:13px">
-                                Pay-First Booking Summary
+                                Instant Booking Summary
                             </div>
                             <div class="summary-row">
                                 <span class="label">Vehicle / Phone</span>
@@ -2148,7 +2166,7 @@
                                 <span class="value" id="sumDuration">—</span>
                             </div>
                             <div class="summary-row" style="border-top:1px solid var(--line);margin-top:6px;padding-top:10px">
-                                <span class="label"><b>Total Payable First</b></span>
+                                <span class="label"><b>Total Payable</b></span>
                                 <span class="value" id="sumAmount" style="color:var(--primary);font-size:15px">—</span>
                             </div>
                         </div>
@@ -2159,7 +2177,7 @@
                                 Browse Slots
                             </button>
                             <button type="submit" class="primary-btn" id="bfSubmit">
-                                Pay & Submit Booking
+                                Pay & Confirm Booking
                             </button>
                         </div>
                     </form>
@@ -2186,7 +2204,7 @@
             };
 
             const updateSummary = () => {
-                const vehicle = ($('#bfVehicle').value || '').trim().toUpperCase();
+                const vehicle = formatVehicleNumber($('#bfVehicle').value);
                 const phone = ($('#bfPhone').value || '').trim();
                 const slotSelect = $('#bfSlot');
                 const opt = slotSelect.options[slotSelect.selectedIndex];
@@ -2207,14 +2225,18 @@
                     const mins = Math.floor((diffMs % 3600000) / 60000);
                     $('#sumDuration').textContent = hours > 0 ? `${hours}h ${mins}m` : `${mins}m`;
                     $('#sumAmount').textContent = slotSelect.value ? `${money(est.amount)} (${money(est.rate)}/hr)` : 'Select a slot';
-                    $('#bfSubmit').textContent = slotSelect.value ? `Pay ${money(est.amount)} & Submit` : 'Pay & Submit Booking';
+                    $('#bfSubmit').textContent = slotSelect.value ? `Pay ${money(est.amount)} & Confirm` : 'Pay & Confirm Booking';
                 } else {
                     $('#sumDuration').textContent = 'Invalid range';
                     $('#sumAmount').textContent = '—';
-                    $('#bfSubmit').textContent = 'Pay & Submit Booking';
+                    $('#bfSubmit').textContent = 'Pay & Confirm Booking';
                 }
             };
 
+            $('#bfVehicle').addEventListener('blur', () => {
+                $('#bfVehicle').value = formatVehicleNumber($('#bfVehicle').value);
+                updateSummary();
+            });
             $('#bfVehicle').addEventListener('input', updateSummary);
             $('#bfPhone').addEventListener('input', updateSummary);
             $('#bfSlot').addEventListener('change', updateSummary);
@@ -2234,7 +2256,11 @@
                 e.preventDefault();
                 const fd = new FormData(e.target);
                 const data = Object.fromEntries(fd.entries());
-                const vehicleNumber = (data.vehicle_number || '').trim().toUpperCase();
+                const vehicleNumber = formatVehicleNumber(data.vehicle_number);
+                if (!isValidVehicleNumber(vehicleNumber)) {
+                    toast('Enter a valid vehicle number (e.g. DL 01 AB 1234).');
+                    return;
+                }
                 const startDt = new Date(data.start_time);
                 const endDt = new Date(data.end_time);
 
@@ -2249,7 +2275,7 @@
 
                 const btn = $('#bfSubmit');
                 btn.disabled = true;
-                btn.textContent = 'Submitting Payment…';
+                btn.textContent = 'Processing Payment…';
 
                 try {
                     const res = await request('/customer/bookings', {
@@ -2260,14 +2286,13 @@
                             slot_id: Number(data.slot_id),
                             start_time: startDt.toISOString(),
                             end_time: endDt.toISOString(),
-                            payment_method: data.payment_method,
-                            payment_reference: (data.payment_reference || '').trim()
+                            payment_method: data.payment_method
                         })
                     });
                     if (customerProfile && !customerProfile.phone && data.customer_phone) {
                         customerProfile.phone = data.customer_phone.trim();
                     }
-                    toast(res.message || 'Payment submitted! Pending Manager/Admin verification.');
+                    toast(res.message || 'Booking confirmed & checked in!');
                     setPage('bookings');
                 } catch (err) {
                     btn.disabled = false;
@@ -2307,8 +2332,8 @@
                             <tbody>
                                 ${bookings && bookings.length > 0
                                     ? bookings.map(b => {
-                                        const canCancel = (b.status === 'payment_verification_pending')
-                                            || (b.status === 'confirmed' && new Date(b.start_time) > new Date());
+                                        const canCancel = (b.status === 'confirmed' || b.status === 'checked_in')
+                                            && new Date(b.start_time) > new Date();
 
                                         return `
                                             <tr>
@@ -2318,11 +2343,10 @@
                                                 <td><small>${formatDateShort(b.start_time)}<br>→ ${formatDateShort(b.end_time)}</small></td>
                                                 <td>
                                                     <b>${money(b.amount)}</b>
-                                                    <br><small class="muted">${escapeHtml((b.payment_method || 'upi').toUpperCase())} · ${escapeHtml(b.payment_reference || '—')}</small>
+                                                    <br><small class="muted">${escapeHtml((b.payment_method || 'upi').toUpperCase())}</small>
                                                 </td>
                                                 <td>
                                                     ${bookingBadgeHtml(b.status)}
-                                                    ${b.rejection_reason ? `<br><small style="color:var(--red)">${escapeHtml(b.rejection_reason)}</small>` : ''}
                                                 </td>
                                                 <td>
                                                     ${canCancel

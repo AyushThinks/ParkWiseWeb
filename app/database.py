@@ -94,6 +94,7 @@ def run_migrations():
             if "bookings" in tables:
                 _ensure_column(conn, inspector, "bookings", "user_id", "INTEGER")
                 _ensure_column(conn, inspector, "bookings", "customer_phone", "VARCHAR(20) DEFAULT ''")
+                _ensure_column(conn, inspector, "bookings", "booking_type", "VARCHAR(20) DEFAULT 'pre_booked'")
                 _ensure_column(conn, inspector, "bookings", "amount", "FLOAT DEFAULT 0")
                 _ensure_column(
                     conn,

@@ -3,7 +3,7 @@ const API = "/api";
 let currentPage = "dashboard";
 let currentUser = null;
 let slotsCache = [];
-let sessionsCache = [];
+let pricingRates = { car: 30, bike: 15, suv: 50, other: 30 };
 
 const $ = (s) => document.querySelector(s);
 const $$ = (s) => document.querySelectorAll(s);
@@ -16,25 +16,25 @@ const ROLE_LABELS = {
 };
 
 const ROLE_ALLOWED_PAGES = {
-  ADMIN: ["dashboard", "payments", "bookings", "sessions", "slots", "vehicles", "users", "pricing", "reports"],
-  MANAGER: ["dashboard", "payments", "bookings", "sessions", "slots", "vehicles", "reports"],
-  ATTENDANT: ["dashboard", "bookings", "sessions", "slots", "vehicles"],
+  ADMIN: ["dashboard", "slots", "users", "pricing", "reports"],
+  MANAGER: ["dashboard", "manager_bookings", "slots"],
+  ATTENDANT: ["walkin", "checkout"],
+};
+
+const ROLE_DEFAULT_PAGE = {
+  ADMIN: "dashboard",
+  MANAGER: "dashboard",
+  ATTENDANT: "walkin",
 };
 
 const STATUS_META = {
-  payment_verification_pending: { label: "Payment Pending", pill: "amber" },
-  confirmed: { label: "Confirmed & Locked", pill: "green" },
-  checked_in: { label: "Checked In", pill: "blue" },
+  confirmed: { label: "Confirmed & Checked In", pill: "green" },
+  checked_in: { label: "Checked In", pill: "green" },
   completed: { label: "Completed", pill: "blue" },
-  payment_rejected: { label: "Payment Rejected", pill: "red" },
   cancelled: { label: "Cancelled", pill: "red" },
-  pending_verification: { label: "Pending Verification", pill: "amber" },
-  paid_verified: { label: "Verified & Paid", pill: "green" },
-  rejected: { label: "Rejected", pill: "red" },
 };
 
 function isAdmin() { return currentUser?.role === "ADMIN"; }
-function isManagerOrAdmin() { return currentUser?.role === "ADMIN" || currentUser?.role === "MANAGER"; }
 function canAccessPage(page) { return (ROLE_ALLOWED_PAGES[currentUser?.role] || []).includes(page); }
 
 function badgeHtml(status) {
@@ -46,6 +46,73 @@ function escapeHtml(s) {
   return String(s ?? "").replace(/[&<>"']/g, (c) => ({
     "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
   }[c]));
+}
+
+function formatVehicleNumber(val) {
+  const compact = String(val || "").replace(/[\s-]+/g, "").toUpperCase();
+  const m = compact.match(/^([A-Z]{2})(\d{1,2})([A-Z]{1,3})(\d{1,4})$/);
+  if (m) return `${m[1]} ${m[2]} ${m[3]} ${m[4]}`;
+  return compact;
+}
+
+function isValidVehicleNumber(val) {
+  const compact = String(val || "").replace(/[\s-]+/g, "").toUpperCase();
+  return /^[A-Z]{2}\d{1,2}[A-Z]{1,3}\d{1,4}$/.test(compact);
+}
+
+function naturalSlotCompare(a, b) {
+  const parse = (code) => {
+    const c = String(code || "").trim().toUpperCase();
+    const m = c.match(/^([A-Z]+)-?(\d+)$/);
+    return m ? [m[1], parseInt(m[2], 10), c] : [c, 0, c];
+  };
+  const [pa, na, ca] = parse(a.code);
+  const [pb, nb, cb] = parse(b.code);
+  if (pa !== pb) return pa.localeCompare(pb);
+  if (na !== nb) return na - nb;
+  return ca.localeCompare(cb);
+}
+
+function renderGroupedSlotRows(slots, onClickExprFn) {
+  if (!slots || slots.length === 0) {
+    return '<div class="empty">No slots found.</div>';
+  }
+  const sorted = [...slots].sort(naturalSlotCompare);
+  const groups = {};
+  sorted.forEach((s) => {
+    const m = String(s.code || "").trim().toUpperCase().match(/^([A-Z]+)/);
+    const prefix = m ? m[1] : "OTHER";
+    if (!groups[prefix]) groups[prefix] = [];
+    groups[prefix].push(s);
+  });
+  return `<div class="slot-rows">${Object.entries(groups).map(([prefix, list]) => `
+    <div class="slot-row-group">
+      <div class="slot-row-label">Row ${escapeHtml(prefix)}</div>
+      <div class="slot-grid">
+        ${list.map((s) => `
+          <button
+            class="slot ${s.status}"
+            onclick="${onClickExprFn(s)}"
+            title="${escapeHtml(s.zone)} · ${escapeHtml(s.slot_type)} · ${s.status.toUpperCase()}"
+          >
+            ${escapeHtml(s.code)}<br><small>${escapeHtml(s.status)}</small>
+          </button>
+        `).join("")}
+      </div>
+    </div>
+  `).join("")}</div>`;
+}
+
+function nowLocal() {
+  const d = new Date();
+  d.setMinutes(d.getMinutes() - d.getTimezoneOffset());
+  return d.toISOString().slice(0, 16);
+}
+
+function hoursFromNowLocal(hours = 2) {
+  const d = new Date(Date.now() + hours * 3600000);
+  d.setMinutes(d.getMinutes() - d.getTimezoneOffset());
+  return d.toISOString().slice(0, 16);
 }
 
 function extractErrorMessage(data, fallback = "Something went wrong.") {
@@ -109,17 +176,6 @@ function toast(message) {
   setTimeout(() => t.classList.remove("show"), 3200);
 }
 
-function updatePendingBadge(count) {
-  const el = $("#pendingPaymentsBadge");
-  if (!el) return;
-  if (isManagerOrAdmin() && count > 0) {
-    el.textContent = count;
-    el.style.display = "inline-block";
-  } else {
-    el.style.display = "none";
-  }
-}
-
 function applyRoleNav() {
   const role = currentUser?.role || "";
   $$(".nav-item[data-page]").forEach((btn) => {
@@ -144,29 +200,25 @@ function setPage(page) {
 
   const labels = {
     dashboard: "Dashboard",
-    payments: "Payment Verification",
-    bookings: isManagerOrAdmin() ? "Bookings" : "Arrivals & Bookings",
-    sessions: "Entry / Exit",
+    walkin: "Walk-in Check-In",
+    checkout: "Check-Out",
+    manager_bookings: "Booked Customers",
     slots: "Parking Slots",
-    vehicles: "Vehicles",
     users: "Users & Roles",
     pricing: "Pricing Rates",
     reports: "Reports & Analytics",
   };
   const subtitles = {
     dashboard: "Here's your parking facility at a glance.",
-    payments: "Review incoming customer payments, approve to lock slots, or reject to release.",
-    bookings: isManagerOrAdmin()
-      ? "Track customer reservations, payment status, and upcoming arrivals."
-      : "Verify on-ground arrival for confirmed paid bookings and check vehicles in.",
-    sessions: "Monitor vehicle arrivals, departures, and parking fees.",
-    slots: isManagerOrAdmin()
+    walkin: "Check in walk-in customers and collect payment in one step.",
+    checkout: "Check out parked vehicles and free slots immediately.",
+    manager_bookings: "View pre-booked and walk-in customer bookings, payments received, and transaction modes.",
+    slots: isAdmin()
       ? "Manage parking slot inventory, live status, and maintenance availability."
-      : "View live status and mark slots available or occupied.",
-    vehicles: "Manage registered vehicles and walk-in customer details.",
+      : "Daily read-only overview of live parking slot availability.",
     users: "Create staff accounts and manage roles across Customer, Attendant, Manager, and Admin.",
-    pricing: "Configure hourly parking rates applied to bookings and walk-in checkouts.",
-    reports: "Consolidated revenue, booking payments, and operational session reports.",
+    pricing: "Configure hourly parking rates applied to bookings and walk-in check-ins.",
+    reports: "Consolidated revenue, payment methods, and booking analytics.",
   };
 
   $("#crumbName").textContent = labels[page];
@@ -176,11 +228,7 @@ function setPage(page) {
   $("#pageSubtitle").textContent = subtitles[page];
 
   const primaryActions = {
-    dashboard: "＋ Add vehicle",
-    vehicles: "＋ Add vehicle",
-    slots: isManagerOrAdmin() ? "＋ Add slot" : null,
-    bookings: isManagerOrAdmin() ? "＋ New booking" : null,
-    sessions: "＋ Check in vehicle",
+    slots: isAdmin() ? "＋ Add slot" : null,
     users: isAdmin() ? "＋ Add user" : null,
   };
   const actionText = primaryActions[page];
@@ -195,11 +243,10 @@ async function renderPage() {
   root.innerHTML = '<div class="loading">Loading…</div>';
   try {
     if (currentPage === "dashboard") await renderDashboard(root);
-    if (currentPage === "payments") await renderPayments(root);
-    if (currentPage === "bookings") await renderBookings(root);
-    if (currentPage === "sessions") await renderSessions(root);
+    if (currentPage === "walkin") await renderWalkIn(root);
+    if (currentPage === "checkout") await renderCheckOut(root);
+    if (currentPage === "manager_bookings") await renderManagerBookings(root);
     if (currentPage === "slots") await renderSlots(root);
-    if (currentPage === "vehicles") await renderVehicles(root);
     if (currentPage === "users") await renderUsers(root);
     if (currentPage === "pricing") await renderPricing(root);
     if (currentPage === "reports") await renderReports(root);
@@ -213,328 +260,330 @@ function stat(icon, value, label, foot, tint, accent) {
 }
 
 // ---------------------------------------------------------------------------
-// Dashboard (Role-Aware)
+// Dashboard (Manager & Admin)
 // ---------------------------------------------------------------------------
 
 async function renderDashboard(root) {
-  const [d, slots, sessions] = await Promise.all([
+  const [d, slots] = await Promise.all([
     request("/dashboard"),
     request("/slots"),
-    request("/sessions"),
   ]);
   slotsCache = slots;
-  sessionsCache = sessions;
-  updatePendingBadge(d.pending_verifications || 0);
 
   const pct = d.total_slots ? d.occupancy_percent : 0;
-  const fourthCard = isManagerOrAdmin()
-    ? stat("₹", money(d.today_revenue), "Today's revenue", `${d.pending_verifications || 0} payment(s) pending review`, "#fff2e5", "#e89a32")
-    : stat("⇄", d.active_sessions, "Active parked sessions", `${d.confirmed_bookings || 0} confirmed arrival(s) ready`, "#fff2e5", "#e89a32");
-
-  const quickButtons = [
-    `<button class="quick-btn" onclick="openCheckIn()"><span>↘</span>Check in vehicle</button>`,
-    `<button class="quick-btn" onclick="setPage('sessions')"><span>↗</span>Check out vehicle</button>`,
-  ];
-  if (isManagerOrAdmin()) {
-    quickButtons.push(`<button class="quick-btn" onclick="setPage('payments')"><span>₹</span>Verify payments (${d.pending_verifications || 0})</button>`);
-    quickButtons.push(`<button class="quick-btn" onclick="openBookingModal()"><span>▦</span>New booking</button>`);
-  } else {
-    quickButtons.push(`<button class="quick-btn" onclick="setPage('bookings')"><span>✓</span>Verify arrivals</button>`);
-    quickButtons.push(`<button class="quick-btn" onclick="openVehicleModal()"><span>▣</span>Register vehicle</button>`);
-  }
+  const quickButtons = isAdmin()
+    ? `
+      <button class="quick-btn" onclick="openSlotModal()"><span>▤</span>Add parking slot</button>
+      <button class="quick-btn" onclick="setPage('users')"><span>◯</span>Manage users</button>
+      <button class="quick-btn" onclick="setPage('pricing')"><span>◇</span>Update pricing</button>
+      <button class="quick-btn" onclick="setPage('reports')"><span>▥</span>View reports</button>
+    `
+    : `
+      <button class="quick-btn" onclick="setPage('manager_bookings')"><span>▦</span>Booked customers</button>
+      <button class="quick-btn" onclick="setPage('slots')"><span>▤</span>Slot overview</button>
+    `;
 
   root.innerHTML = `
   <div class="stats">
-    ${stat("▣", d.total_vehicles, "Registered vehicles", "Across all vehicle types", "#e9f3ff", "#2688e8")}
-    ${stat("P", d.occupied_slots, "Occupied slots", `${pct}% facility utilization`, "#e7f9ef", "#1db477")}
-    ${stat("▤", d.available_slots, "Available slots", `${d.reserved_slots || 0} reserved · ${d.pending_slots || 0} pending`, "#f0eaff", "#8055e8")}
-    ${fourthCard}
+    ${stat("P", d.occupied_slots, "Occupied slots", `${pct}% facility occupancy`, "#e7f9ef", "#1db477")}
+    ${stat("▤", d.available_slots, "Available slots", `${d.maintenance_slots || 0} in maintenance`, "#f0eaff", "#8055e8")}
+    ${stat("▦", d.active_checked_in || 0, "Checked-in vehicles", `${d.total_bookings || 0} total bookings`, "#e9f3ff", "#2688e8")}
+    ${stat("₹", money(d.today_revenue || 0), "Today's revenue", "Pre-booked + walk-in payments", "#fff2e5", "#e89a32")}
   </div>
   <div class="content-grid">
     <section class="panel"><div class="panel-head"><h3>Parking occupancy</h3><span class="muted">Live overview</span></div>
-      <div class="occupancy"><div class="donut" style="--percent:${pct}%"><div class="donut-inner"><b>${pct}%</b><small>In use</small></div></div><div class="legend">
+      <div class="occupancy"><div class="donut" style="--percent:${pct}%"><div class="donut-inner"><b>${pct}%</b><small>Occupied</small></div></div><div class="legend">
         <div class="legend-row"><span class="legend-label"><i class="dot" style="background:#6855e8"></i>Occupied</span><b>${d.occupied_slots}</b></div>
-        <div class="legend-row"><span class="legend-label"><i class="dot" style="background:#e8b04b"></i>Reserved</span><b>${d.reserved_slots || 0}</b></div>
-        <div class="legend-row"><span class="legend-label"><i class="dot" style="background:#f59e0b"></i>Pending Payment</span><b>${d.pending_slots || 0}</b></div>
         <div class="legend-row"><span class="legend-label"><i class="dot" style="background:#e9e9f4"></i>Available</span><b>${d.available_slots}</b></div>
+        <div class="legend-row"><span class="legend-label"><i class="dot" style="background:#9ca3af"></i>Maintenance</span><b>${d.maintenance_slots || 0}</b></div>
         <hr style="border:0;border-top:1px solid var(--line);width:100%">
         <div class="legend-row"><span class="legend-label">Total capacity</span><b>${d.total_slots}</b></div>
       </div></div>
     </section>
-    <section class="panel"><div class="panel-head"><h3>Recent entry / exit</h3><button class="link-btn" onclick="setPage('sessions')">View all →</button></div><div class="entry-list">
-      ${sessions.slice(0, 5).map((s) => `<div class="entry"><div class="entry-icon ${s.status === "completed" ? "out" : ""}">${s.status === "active" ? "➜" : "↗"}</div><div class="entry-info"><b>${escapeHtml(s.vehicle)}</b><small>${s.status === "active" ? "Entry" : "Exit"} · Slot ${escapeHtml(s.slot)} · ${new Date(s.entry_time).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</small></div><span class="pill ${s.status === "active" ? "green" : "red"}">${s.status === "active" ? "IN" : "OUT"}</span></div>`).join("") || '<div class="empty">No vehicle activity yet.</div>'}
+    <section class="panel"><div class="panel-head"><h3>Recent bookings</h3>${!isAdmin() ? `<button class="link-btn" onclick="setPage('manager_bookings')">View all →</button>` : `<button class="link-btn" onclick="setPage('reports')">Reports →</button>`}</div><div class="entry-list">
+      ${(d.recent_bookings || []).slice(0, 5).map((b) => `<div class="entry"><div class="entry-icon">▦</div><div class="entry-info"><b>${escapeHtml(b.vehicle_number)} · Slot ${escapeHtml(b.slot_code)}</b><small>${escapeHtml(b.customer_name)} · ${money(b.amount)} (${escapeHtml((b.payment_method || "upi").toUpperCase())})</small></div>${badgeHtml(b.status)}</div>`).join("") || '<div class="empty">No bookings yet.</div>'}
     </div></section>
     <section class="panel"><div class="panel-head"><h3>Quick actions</h3><span class="muted">Shortcuts</span></div><div class="quick-grid">
-      ${quickButtons.join("")}
+      ${quickButtons}
     </div></section>
   </div>
-  <div class="lower-grid">
-    <section class="panel"><div class="panel-head"><h3>Parking lot overview</h3><div class="slot-legend"><span><i style="background:#20b978"></i>Available</span><span><i style="background:#8065ed"></i>Occupied</span><span><i style="background:#e8b04b"></i>Reserved</span><span><i style="background:#f59e0b"></i>Pending</span></div></div><div class="slot-grid">
-      ${slots.slice(0, 20).map((s) => `<button class="slot ${s.status}" title="${escapeHtml(s.zone)} · ${s.status.toUpperCase()}" onclick="setPage('slots')">${escapeHtml(s.code)}</button>`).join("") || '<div class="empty">No slots added yet.</div>'}
-    </div></section>
-    <section class="panel"><div class="panel-head"><h3>Recent activity</h3><span class="muted">Live updates</span></div><div class="activity">
-      ${((d.recent_bookings && d.recent_bookings.length > 0) || sessions.length > 0)
-        ? [
-            ...(d.recent_bookings || []).slice(0, 4).map((b) => ({
-              icon: b.status === "payment_verification_pending" ? "₹" : "▦",
-              title: `${escapeHtml(b.slot_code || "—")} · ${escapeHtml(b.vehicle_number)}`,
-              sub: `${escapeHtml(b.customer_name || "Customer")} · ${STATUS_META[b.status]?.label || b.status}`,
-              amber: b.status === "payment_verification_pending" || b.status === "confirmed",
-            })),
-            ...sessions.slice(0, 3).map((s) => ({
-              icon: s.status === "active" ? "▣" : "↗",
-              title: `${s.status === "active" ? "Vehicle parked" : "Checked out"} · ${escapeHtml(s.vehicle)}`,
-              sub: `Slot ${escapeHtml(s.slot)} · ${new Date(s.entry_time).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}`,
-              amber: false,
-            })),
-          ].slice(0, 5).map((item) => `
-            <div class="activity-row">
-              <div class="activity-symbol" style="${item.amber ? "background:#fef3c7;color:#d97706" : ""}">${item.icon}</div>
-              <div style="flex:1;min-width:0">
-                <b>${item.title}</b>
-                <small style="display:block;color:var(--muted);font-size:10px">${item.sub}</small>
-              </div>
-            </div>
-          `).join("")
-        : '<div class="empty">Activity will appear here.</div>'}
-    </div></section>
-  </div>`;
+  <section class="panel"><div class="panel-head"><h3>Parking lot overview</h3><div class="slot-legend"><span><i style="background:#20b978"></i>Available</span><span><i style="background:#8065ed"></i>Occupied</span></div></div>
+    ${renderGroupedSlotRows(slots, (s) => isAdmin() ? `slotInfo(${s.id})` : `toast('${escapeHtml(s.code)} · ${escapeHtml(s.zone)} · ${s.status.toUpperCase()}')`)}
+  </section>`;
 }
 
 // ---------------------------------------------------------------------------
-// Payments Verification (Manager & Admin)
+// Attendant: Walk-In Check-In (Vehicle No., Mobile No., Slot, Time Slot, Payment)
 // ---------------------------------------------------------------------------
 
-async function renderPayments(root, filterStatus = "") {
-  const query = filterStatus ? `?payment_status=${encodeURIComponent(filterStatus)}` : "";
-  const data = await request(`/payments${query}`);
+async function renderWalkIn(root) {
+  const startVal = nowLocal();
+  const endVal = hoursFromNowLocal(2);
+
+  const loadWindowSlots = async (sVal, eVal) => {
+    const startIso = new Date(sVal).toISOString();
+    const endIso = new Date(eVal).toISOString();
+    return await request(`/slots?start_time=${encodeURIComponent(startIso)}&end_time=${encodeURIComponent(endIso)}`);
+  };
+
+  let slots = await loadWindowSlots(startVal, endVal);
+  slotsCache = slots;
+
+  const estimateWalkIn = (slotType, sVal, eVal) => {
+    const ms = new Date(eVal) - new Date(sVal);
+    if (isNaN(ms) || ms <= 0) return 0;
+    const hrs = Math.max(1, ms / 3600000);
+    const rate = Number(pricingRates[(slotType || "car").toLowerCase()] ?? 30);
+    return Math.round(hrs * rate * 100) / 100;
+  };
+
+  root.innerHTML = `
+  <section class="panel" style="max-width:740px">
+    <div class="panel-head"><h3>Walk-in Check-In & Payment</h3><span class="muted">For customers without a prior booking</span></div>
+    <form id="walkInForm">
+      <div class="form-grid">
+        <div class="field">
+          <label>Vehicle Number</label>
+          <input name="vehicle_number" id="wiVehicle" type="text" placeholder="e.g. DL 01 AB 1234" required>
+        </div>
+        <div class="field">
+          <label>Mobile Number</label>
+          <input name="customer_phone" id="wiPhone" type="tel" placeholder="10-digit mobile number" pattern="[6-9][0-9]{9}" maxlength="10" required>
+        </div>
+        <div class="field">
+          <label>Start Time</label>
+          <input name="start_time" id="wiStart" type="datetime-local" value="${startVal}" required>
+        </div>
+        <div class="field">
+          <label>End Time</label>
+          <input name="end_time" id="wiEnd" type="datetime-local" value="${endVal}" required>
+        </div>
+        <div class="field full">
+          <label>Slot</label>
+          <select name="slot_id" id="wiSlot" required>
+            <option value="">— Select an available slot —</option>
+            ${slots.map((s) => `<option value="${s.id}" data-type="${escapeHtml(s.slot_type)}" ${s.status !== "available" ? "disabled" : ""}>${escapeHtml(s.code)} — ${s.slot_type.toUpperCase()} (${money(pricingRates[s.slot_type] ?? 30)}/hr)${s.status !== "available" ? ` [${s.status.toUpperCase()}]` : ""}</option>`).join("")}
+          </select>
+        </div>
+        <div class="field">
+          <label>Payment Amount (₹)</label>
+          <input name="amount" id="wiAmount" type="number" step="0.01" min="1" required placeholder="Auto-calculated">
+        </div>
+        <div class="field">
+          <label>Payment Mode</label>
+          <select name="payment_method" id="wiPayMode" required>
+            <option value="cash">Cash</option>
+            <option value="upi">UPI</option>
+            <option value="card">Card</option>
+            <option value="netbanking">NetBanking</option>
+            <option value="wallet">Wallet</option>
+          </select>
+        </div>
+      </div>
+      <div class="modal-actions">
+        <button type="submit" class="primary-btn" id="wiSubmit">Complete Check-In & Payment</button>
+      </div>
+    </form>
+  </section>`;
+
+  const updateAmount = () => {
+    const sel = $("#wiSlot");
+    const opt = sel.options[sel.selectedIndex];
+    const stype = opt?.dataset?.type || "car";
+    const est = estimateWalkIn(stype, $("#wiStart").value, $("#wiEnd").value);
+    if (sel.value && est > 0) $("#wiAmount").value = est;
+  };
+
+  const refreshSlotsForWindow = async () => {
+    const sVal = $("#wiStart").value;
+    const eVal = $("#wiEnd").value;
+    if (!sVal || !eVal || new Date(eVal) <= new Date(sVal)) return;
+    const cur = $("#wiSlot").value;
+    try {
+      slots = await loadWindowSlots(sVal, eVal);
+      $("#wiSlot").innerHTML = `<option value="">— Select an available slot —</option>` +
+        slots.map((s) => `<option value="${s.id}" data-type="${escapeHtml(s.slot_type)}" ${s.status !== "available" ? "disabled" : ""} ${String(s.id) === cur && s.status === "available" ? "selected" : ""}>${escapeHtml(s.code)} — ${s.slot_type.toUpperCase()} (${money(pricingRates[s.slot_type] ?? 30)}/hr)${s.status !== "available" ? ` [${s.status.toUpperCase()}]` : ""}</option>`).join("");
+      updateAmount();
+    } catch {}
+  };
+
+  $("#wiVehicle").addEventListener("blur", () => {
+    $("#wiVehicle").value = formatVehicleNumber($("#wiVehicle").value);
+  });
+  $("#wiSlot").addEventListener("change", updateAmount);
+  $("#wiStart").addEventListener("change", refreshSlotsForWindow);
+  $("#wiEnd").addEventListener("change", refreshSlotsForWindow);
+
+  $("#walkInForm").onsubmit = async (e) => {
+    e.preventDefault();
+    const vnum = formatVehicleNumber($("#wiVehicle").value);
+    if (!isValidVehicleNumber(vnum)) {
+      toast("Enter a valid vehicle number (e.g. DL 01 AB 1234).");
+      return;
+    }
+    const startDt = new Date($("#wiStart").value);
+    const endDt = new Date($("#wiEnd").value);
+    if (isNaN(startDt.getTime()) || isNaN(endDt.getTime()) || endDt <= startDt) {
+      toast("End time must be after start time.");
+      return;
+    }
+
+    const btn = $("#wiSubmit");
+    btn.disabled = true;
+    btn.textContent = "Processing…";
+    try {
+      const res = await request("/attendant/walk-in", {
+        method: "POST",
+        body: JSON.stringify({
+          vehicle_number: vnum,
+          customer_phone: $("#wiPhone").value.trim(),
+          slot_id: Number($("#wiSlot").value),
+          start_time: startDt.toISOString(),
+          end_time: endDt.toISOString(),
+          amount: Number($("#wiAmount").value),
+          payment_method: $("#wiPayMode").value,
+        }),
+      });
+      toast(res.message || "Walk-in checked in!");
+      setPage("checkout");
+    } catch (err) {
+      toast(err.message);
+      btn.disabled = false;
+      btn.textContent = "Complete Check-In & Payment";
+    }
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Attendant: Check-Out (Vehicle Number + Slot Number only)
+// ---------------------------------------------------------------------------
+
+async function renderCheckOut(root) {
+  const rows = await request("/attendant/checkouts");
+  root.innerHTML = `<section class="panel">
+    <div class="panel-head"><h3>Active Parked Vehicles (${rows.length})</h3><button class="secondary-btn" onclick="renderPage()">↻ Refresh</button></div>
+    <div class="table-wrap"><table class="data-table">
+      <thead><tr><th>VEHICLE NUMBER</th><th>SLOT NUMBER</th><th>ACTION</th></tr></thead>
+      <tbody>
+        ${rows.map((r) => `<tr>
+          <td><b>${escapeHtml(r.vehicle_number)}</b></td>
+          <td><b>${escapeHtml(r.slot_code)}</b></td>
+          <td class="table-actions"><button class="approve" onclick="checkoutBooking(${r.booking_id}, '${escapeHtml(r.vehicle_number)}', '${escapeHtml(r.slot_code)}')">Check Out</button></td>
+        </tr>`).join("") || '<tr><td colspan="3" class="empty">No vehicles currently checked in.</td></tr>'}
+      </tbody>
+    </table></div>
+  </section>`;
+}
+
+async function checkoutBooking(bookingId, vehicleNo, slotCode) {
+  if (!confirm(`Check out ${vehicleNo} from Slot ${slotCode}?`)) return;
+  try {
+    const res = await request(`/attendant/checkout/${bookingId}`, { method: "POST" });
+    toast(res.message || `Checked out ${vehicleNo}.`);
+    renderPage();
+  } catch (e) { toast(e.message); }
+}
+
+// ---------------------------------------------------------------------------
+// Manager: Booked Customers & Payments Received (Read-Only)
+// ---------------------------------------------------------------------------
+
+async function renderManagerBookings(root, typeFilter = "", methodFilter = "") {
+  const params = new URLSearchParams();
+  if (typeFilter) params.set("booking_type", typeFilter);
+  if (methodFilter) params.set("payment_method", methodFilter);
+  const qs = params.toString() ? `?${params.toString()}` : "";
+
+  const data = await request(`/manager/bookings${qs}`);
   const sum = data.summary || {};
-  updatePendingBadge(sum.pending_count || 0);
 
   root.innerHTML = `
   <div class="stats">
-    ${stat("!", sum.pending_count || 0, "Pending verification", "Awaiting Manager/Admin review", "#fff7e6", "#d97706")}
-    ${stat("✓", sum.verified_count || 0, "Verified payments", "Confirmed & slots locked", "#e7f9ef", "#1db477")}
-    ${stat("✕", sum.rejected_count || 0, "Rejected / failed", "Slots automatically released", "#fff0f2", "#df5268")}
-    ${stat("₹", money(sum.verified_revenue || 0), "Verified revenue", "From confirmed bookings", "#f0eaff", "#8055e8")}
+    ${stat("▦", sum.total_bookings || 0, "Total bookings", "Pre-booked + walk-in", "#e9f3ff", "#2688e8")}
+    ${stat("◯", sum.pre_booked_count || 0, "Pre-booked customers", "Online reservations", "#f0eaff", "#8055e8")}
+    ${stat("↘", sum.walk_in_count || 0, "Walk-in customers", "Checked in by attendant", "#e7f9ef", "#1db477")}
+    ${stat("₹", money(sum.total_received || 0), "Payments received", "Total collected revenue", "#fff2e5", "#e89a32")}
   </div>
   <section class="panel">
     <div class="toolbar">
-      <div><b>Incoming payment verification</b><div class="muted" style="font-size:11px;margin-top:4px">Approve a paid booking to confirm & lock the slot, or reject to release it automatically.</div></div>
-      <select class="search-input" id="paymentStatusFilter">
-        <option value="" ${filterStatus === "" ? "selected" : ""}>All payments</option>
-        <option value="pending_verification" ${filterStatus === "pending_verification" ? "selected" : ""}>Pending verification</option>
-        <option value="paid_verified" ${filterStatus === "paid_verified" ? "selected" : ""}>Verified & paid</option>
-        <option value="rejected" ${filterStatus === "rejected" ? "selected" : ""}>Rejected</option>
-        <option value="cancelled" ${filterStatus === "cancelled" ? "selected" : ""}>Cancelled</option>
-      </select>
-    </div>
-    <div class="table-wrap"><table class="data-table">
-      <thead><tr><th>BOOKING</th><th>CUSTOMER / PHONE</th><th>VEHICLE / SLOT</th><th>WINDOW</th><th>AMOUNT</th><th>PAYMENT REF</th><th>STATUS</th><th>ACTIONS</th></tr></thead>
-      <tbody>
-        ${data.payments.map((b) => `
-          <tr>
-            <td><b>#BK-${b.id}</b></td>
-            <td><b>${escapeHtml(b.customer_name)}</b><br><small class="muted">${escapeHtml(b.customer_phone || "—")}</small></td>
-            <td><b>${escapeHtml(b.vehicle_number)}</b><br><small class="muted">Slot ${escapeHtml(b.slot_code)}</small></td>
-            <td><small>${new Date(b.start_time).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" })}<br>→ ${new Date(b.end_time).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" })}</small></td>
-            <td><b>${money(b.amount)}</b><br><small class="muted">${escapeHtml((b.payment_method || "upi").toUpperCase())}</small></td>
-            <td><code>${escapeHtml(b.payment_reference || "—")}</code>${b.rejection_reason ? `<br><small style="color:var(--red)">${escapeHtml(b.rejection_reason)}</small>` : ""}</td>
-            <td>${badgeHtml(b.payment_status)}</td>
-            <td class="table-actions">
-              ${b.status === "payment_verification_pending"
-                ? `<button class="approve" onclick="approvePayment(${b.id})">✓ Approve</button> <button class="reject" onclick="openRejectPaymentModal(${b.id})">✕ Reject</button>`
-                : b.verified_by_name
-                  ? `<small class="muted">By ${escapeHtml(b.verified_by_name)}</small>`
-                  : '<span class="muted">—</span>'}
-            </td>
-          </tr>
-        `).join("") || '<tr><td colspan="8" class="empty">No payment records found.</td></tr>'}
-      </tbody>
-    </table></div>
-  </section>`;
-
-  $("#paymentStatusFilter").addEventListener("change", (e) => renderPayments(root, e.target.value));
-}
-
-async function approvePayment(id) {
-  if (!confirm(`Confirm payment verification for Booking #BK-${id}? This will lock the slot for the customer.`)) return;
-  try {
-    const res = await request(`/bookings/${id}/approve-payment`, { method: "POST" });
-    toast(res.message || "Payment approved & slot locked.");
-    renderPage();
-  } catch (e) { toast(e.message); }
-}
-
-function openRejectPaymentModal(id) {
-  openModal(
-    `Reject payment #BK-${id}`,
-    [{ name: "reason", label: "Reason for rejection", value: "Transaction reference not found.", full: true }],
-    async (d) => {
-      const res = await request(`/bookings/${id}/reject-payment`, {
-        method: "POST",
-        body: JSON.stringify({ reason: d.reason }),
-      });
-      return res.message || "Payment rejected and slot released.";
-    },
-    "Reject & Release Slot"
-  );
-}
-
-// ---------------------------------------------------------------------------
-// Bookings & On-Ground Arrival Verification
-// ---------------------------------------------------------------------------
-
-async function renderBookings(root, statusFilter = "") {
-  const query = statusFilter ? `?status=${encodeURIComponent(statusFilter)}` : "";
-  const rows = await request(`/bookings${query}`);
-
-  root.innerHTML = `<section class="panel">
-    <div class="toolbar">
-      <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
-        <b>${isManagerOrAdmin() ? "Reservations" : "Arrivals & Reservations"}</b>
-        <select class="search-input" id="bookingStatusFilter" style="min-width:190px">
-          <option value="" ${statusFilter === "" ? "selected" : ""}>All statuses</option>
-          <option value="payment_verification_pending" ${statusFilter === "payment_verification_pending" ? "selected" : ""}>Payment pending</option>
-          <option value="confirmed" ${statusFilter === "confirmed" ? "selected" : ""}>Confirmed (ready to arrive)</option>
-          <option value="checked_in" ${statusFilter === "checked_in" ? "selected" : ""}>Checked in</option>
-          <option value="completed" ${statusFilter === "completed" ? "selected" : ""}>Completed</option>
-          <option value="payment_rejected" ${statusFilter === "payment_rejected" ? "selected" : ""}>Payment rejected</option>
-          <option value="cancelled" ${statusFilter === "cancelled" ? "selected" : ""}>Cancelled</option>
+      <div><b>Booked Customers & Payments</b><div class="muted" style="font-size:11px;margin-top:4px">All pre-booked and walk-in customers with payment amount and transaction mode.</div></div>
+      <div style="display:flex;gap:10px;flex-wrap:wrap">
+        <select class="search-input" id="mgrTypeFilter" style="min-width:150px">
+          <option value="" ${typeFilter === "" ? "selected" : ""}>All types</option>
+          <option value="pre_booked" ${typeFilter === "pre_booked" ? "selected" : ""}>Pre-booked</option>
+          <option value="walk_in" ${typeFilter === "walk_in" ? "selected" : ""}>Walk-in</option>
+        </select>
+        <select class="search-input" id="mgrMethodFilter" style="min-width:150px">
+          <option value="" ${methodFilter === "" ? "selected" : ""}>All modes</option>
+          <option value="upi" ${methodFilter === "upi" ? "selected" : ""}>UPI</option>
+          <option value="card" ${methodFilter === "card" ? "selected" : ""}>Card</option>
+          <option value="cash" ${methodFilter === "cash" ? "selected" : ""}>Cash</option>
+          <option value="netbanking" ${methodFilter === "netbanking" ? "selected" : ""}>NetBanking</option>
+          <option value="wallet" ${methodFilter === "wallet" ? "selected" : ""}>Wallet</option>
         </select>
       </div>
-      ${isManagerOrAdmin() ? `<button class="primary-btn" onclick="openBookingModal()">＋ New booking</button>` : ""}
     </div>
     <div class="table-wrap"><table class="data-table">
-      <thead><tr><th>BOOKING</th><th>CUSTOMER / PHONE</th><th>VEHICLE</th><th>SLOT</th><th>START</th><th>AMOUNT</th><th>STATUS</th><th>ACTION</th></tr></thead>
+      <thead><tr><th>BOOKING</th><th>CUSTOMER / MOBILE</th><th>VEHICLE</th><th>TYPE</th><th>SLOT & TIME WINDOW</th><th>PAYMENT</th><th>MODE</th><th>STATUS</th></tr></thead>
       <tbody>
-        ${rows.map((b) => {
-          const actions = [];
-          if (b.status === "payment_verification_pending" && isManagerOrAdmin()) {
-            actions.push(`<button class="approve" onclick="approvePayment(${b.id})">Verify Pay</button>`);
-            actions.push(`<button class="reject" onclick="openRejectPaymentModal(${b.id})">Reject</button>`);
-          }
-          if (b.status === "confirmed") {
-            actions.push(`<button class="approve" onclick="verifyArrival(${b.id})">Check In</button>`);
-          }
-          if ((b.status === "confirmed" || b.status === "payment_verification_pending") && isManagerOrAdmin()) {
-            actions.push(`<button onclick="cancelAdminBooking(${b.id})">Cancel</button>`);
-          }
-          return `<tr>
-            <td><b>#BK-${b.id}</b></td>
-            <td>${escapeHtml(b.customer_name)}<br><small class="muted">${escapeHtml(b.customer_phone || "—")}</small></td>
-            <td><b>${escapeHtml(b.vehicle_number)}</b></td>
-            <td>${escapeHtml(b.slot_code)}</td>
-            <td><small>${new Date(b.start_time).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" })}</small></td>
-            <td><b>${money(b.amount)}</b><br><small class="muted">${escapeHtml((b.payment_reference || "—").slice(0, 14))}</small></td>
-            <td>${badgeHtml(b.status)}</td>
-            <td class="table-actions" style="white-space:nowrap">${actions.join(" ") || "—"}</td>
-          </tr>`;
-        }).join("") || '<tr><td colspan="8" class="empty">No bookings found.</td></tr>'}
+        ${data.bookings.map((b) => `<tr>
+          <td><b>#BK-${b.id}</b></td>
+          <td><b>${escapeHtml(b.customer_name)}</b><br><small class="muted">${escapeHtml(b.customer_phone || "—")}</small></td>
+          <td><b>${escapeHtml(b.vehicle_number)}</b></td>
+          <td><span class="pill ${b.booking_type === "walk_in" ? "amber" : "blue"}">${b.booking_type === "walk_in" ? "Walk-in" : "Pre-booked"}</span></td>
+          <td><b>${escapeHtml(b.slot_code)}</b><br><small class="muted">${new Date(b.start_time).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" })} → ${new Date(b.end_time).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</small></td>
+          <td><b>${money(b.amount)}</b></td>
+          <td>${escapeHtml((b.payment_method || "upi").toUpperCase())}</td>
+          <td>${badgeHtml(b.status)}</td>
+        </tr>`).join("") || '<tr><td colspan="8" class="empty">No bookings recorded yet.</td></tr>'}
       </tbody>
     </table></div>
   </section>`;
 
-  $("#bookingStatusFilter").addEventListener("change", (e) => renderBookings(root, e.target.value));
-}
-
-async function verifyArrival(id) {
-  if (!confirm(`Verify on-ground arrival for Booking #BK-${id} and check the vehicle in?`)) return;
-  try {
-    const res = await request(`/bookings/${id}/arrive`, { method: "POST" });
-    toast(res.message || "Arrival verified and checked in.");
-    renderPage();
-  } catch (e) { toast(e.message); }
-}
-
-async function cancelAdminBooking(id) {
-  if (!confirm("Cancel this booking? This will automatically release the slot.")) return;
-  try {
-    const res = await request(`/bookings/${id}/cancel`, { method: "POST" });
-    toast(res.message || "Booking cancelled.");
-    renderPage();
-  } catch (e) { toast(e.message); }
+  $("#mgrTypeFilter").addEventListener("change", () => renderManagerBookings(root, $("#mgrTypeFilter").value, $("#mgrMethodFilter").value));
+  $("#mgrMethodFilter").addEventListener("change", () => renderManagerBookings(root, $("#mgrTypeFilter").value, $("#mgrMethodFilter").value));
 }
 
 // ---------------------------------------------------------------------------
-// Vehicles
-// ---------------------------------------------------------------------------
-
-async function renderVehicles(root) {
-  const rows = await request("/vehicles");
-  root.innerHTML = `<section class="panel"><div class="toolbar"><input class="search-input" id="vehicleSearch" placeholder="Search registration or owner…"><span class="muted">${rows.length} registered vehicles</span></div><div class="table-wrap"><table class="data-table"><thead><tr><th>REGISTRATION</th><th>OWNER</th><th>PHONE</th><th>TYPE</th><th>ACTION</th></tr></thead><tbody id="vehicleRows">${vehicleRows(rows)}</tbody></table></div></section>`;
-  $("#vehicleSearch").addEventListener("input", async (e) => {
-    const filtered = await request("/vehicles?search=" + encodeURIComponent(e.target.value));
-    $("#vehicleRows").innerHTML = vehicleRows(filtered);
-  });
-}
-
-function vehicleRows(rows) {
-  return rows.map((v) => {
-    const actions = [];
-    if (isManagerOrAdmin()) actions.push(`<button onclick="editVehicle(${v.id})">Edit</button>`);
-    if (isAdmin()) actions.push(`<button class="reject" onclick="removeVehicle(${v.id})">Delete</button>`);
-    return `<tr><td><b>${escapeHtml(v.registration_number)}</b></td><td>${escapeHtml(v.owner_name)}</td><td>${escapeHtml(v.phone || "—")}</td><td>${escapeHtml(v.vehicle_type.toUpperCase())}</td><td class="table-actions">${actions.join(" ") || '<span class="muted">View only</span>'}</td></tr>`;
-  }).join("") || '<tr><td colspan="5" class="empty">No vehicles found.</td></tr>';
-}
-
-// ---------------------------------------------------------------------------
-// Slots
+// Slots (Natural Order + Grouped by Letter Prefix Row)
 // ---------------------------------------------------------------------------
 
 async function renderSlots(root) {
   const rows = await request("/slots");
   slotsCache = rows;
-  root.innerHTML = `<section class="panel"><div class="toolbar"><div><b>${rows.length} parking slots</b><div class="muted" style="font-size:11px;margin-top:4px">Click any slot to view status or perform role actions.</div></div><select class="search-input" id="slotFilter"><option value="">All statuses</option><option value="available">available</option><option value="occupied">occupied</option><option value="reserved">reserved</option><option value="pending">pending payment</option><option value="maintenance">maintenance</option></select></div><div class="slot-grid" id="slotGrid">${slotButtons(rows)}</div></section>`;
+  root.innerHTML = `<section class="panel">
+    <div class="toolbar">
+      <div><b>${rows.length} parking slots</b><div class="muted" style="font-size:11px;margin-top:4px">${isAdmin() ? "Click any slot to edit or delete." : "Live read-only slot availability grouped by row."}</div></div>
+      <select class="search-input" id="slotFilter"><option value="">All statuses</option><option value="available">available</option><option value="occupied">occupied</option><option value="maintenance">maintenance</option></select>
+    </div>
+    <div id="slotGrid">${renderGroupedSlotRows(rows, (s) => isAdmin() ? `slotInfo(${s.id})` : `toast('${escapeHtml(s.code)} · ${escapeHtml(s.zone)} · ${s.status.toUpperCase()}')`)}</div>
+  </section>`;
+
   $("#slotFilter").addEventListener("change", (e) => {
-    $("#slotGrid").innerHTML = slotButtons(rows.filter((s) => !e.target.value || s.status === e.target.value));
+    const filtered = rows.filter((s) => !e.target.value || s.status === e.target.value);
+    $("#slotGrid").innerHTML = renderGroupedSlotRows(filtered, (s) => isAdmin() ? `slotInfo(${s.id})` : `toast('${escapeHtml(s.code)} · ${escapeHtml(s.zone)} · ${s.status.toUpperCase()}')`);
   });
 }
 
-function slotButtons(rows) {
-  return rows.map((s) => `<button class="slot ${s.status}" onclick="slotInfo(${s.id})" title="${escapeHtml(s.zone)} · ${escapeHtml(s.slot_type)} · ${s.status.toUpperCase()}">${escapeHtml(s.code)}<br><small>${escapeHtml(s.status)}</small></button>`).join("") || '<div class="empty" style="grid-column:1/-1">No slots found.</div>';
-}
-
 function slotInfo(id) {
+  if (!isAdmin()) return;
   const s = slotsCache.find((x) => x.id === id);
   if (!s) return;
-
-  const statusChoices = isManagerOrAdmin()
-    ? [
-        { value: "available", label: "Available" },
-        { value: "occupied", label: "Occupied" },
-        { value: "maintenance", label: "Maintenance" },
-      ]
-    : [
-        { value: "available", label: "Available" },
-        { value: "occupied", label: "Occupied" },
-      ];
-
   const baseStatus = ["available", "occupied", "maintenance"].includes(s.status) ? s.status : "available";
-  const fields = isManagerOrAdmin()
-    ? [
-        { name: "code", label: "Slot code", value: s.code },
-        { name: "zone", label: "Parking zone", value: s.zone },
-        { name: "slot_type", label: "Slot type", value: s.slot_type, options: ["car", "bike", "suv"].map((x) => ({ value: x, label: x.toUpperCase() })) },
-        { name: "status", label: "Physical status", value: baseStatus, options: statusChoices },
-      ]
-    : [
-        { name: "status", label: `Slot ${s.code} (${s.slot_type.toUpperCase()}) status`, value: baseStatus, options: statusChoices, full: true },
-      ];
-
   openModal(
     `Manage Slot ${s.code}`,
-    fields,
+    [
+      { name: "code", label: "Slot code", value: s.code },
+      { name: "zone", label: "Parking zone", value: s.zone },
+      { name: "slot_type", label: "Slot type", value: s.slot_type, options: ["car", "bike", "suv"].map((x) => ({ value: x, label: x.toUpperCase() })) },
+      { name: "status", label: "Physical status", value: baseStatus, options: [{ value: "available", label: "Available" }, { value: "occupied", label: "Occupied" }, { value: "maintenance", label: "Maintenance" }] },
+    ],
     async (d) => {
-      if (isManagerOrAdmin()) {
-        await request(`/slots/${s.id}`, { method: "PATCH", body: JSON.stringify(d) });
-      } else {
-        await request(`/slots/${s.id}/status`, { method: "PATCH", body: JSON.stringify({ status: d.status }) });
-      }
+      await request(`/slots/${s.id}`, { method: "PATCH", body: JSON.stringify(d) });
       return `Slot ${s.code} updated.`;
     },
     "Update Slot",
-    isAdmin() ? () => deleteSlot(s.id, s.code) : null
+    () => deleteSlot(s.id, s.code)
   );
 }
 
@@ -548,35 +597,19 @@ async function deleteSlot(id, code) {
   } catch (e) { toast(e.message); }
 }
 
-// ---------------------------------------------------------------------------
-// Entry / Exit Sessions
-// ---------------------------------------------------------------------------
-
-async function renderSessions(root) {
-  const [rows, bookings] = await Promise.all([
-    request("/sessions"),
-    request("/bookings?status=confirmed"),
-  ]);
-  sessionsCache = rows;
-
-  const arrivalsBanner = bookings.length > 0 ? `
-    <section class="panel" style="margin-bottom:16px">
-      <div class="panel-head"><h3>Confirmed bookings awaiting arrival (${bookings.length})</h3><span class="muted">Paid & verified</span></div>
-      <div class="table-wrap"><table class="data-table"><thead><tr><th>BOOKING</th><th>CUSTOMER</th><th>VEHICLE</th><th>SLOT</th><th>START TIME</th><th>ACTION</th></tr></thead><tbody>
-        ${bookings.map((b) => `<tr><td><b>#BK-${b.id}</b></td><td>${escapeHtml(b.customer_name)}</td><td><b>${escapeHtml(b.vehicle_number)}</b></td><td>${escapeHtml(b.slot_code)}</td><td><small>${new Date(b.start_time).toLocaleString()}</small></td><td class="table-actions"><button class="approve" onclick="verifyArrival(${b.id})">✓ Verify Arrival & Check In</button></td></tr>`).join("")}
-      </tbody></table></div>
-    </section>
-  ` : "";
-
-  root.innerHTML = `
-  ${arrivalsBanner}
-  <section class="panel"><div class="panel-head"><h3>Parking sessions</h3><button class="primary-btn" onclick="openCheckIn()">＋ Check in vehicle</button></div><div class="table-wrap"><table class="data-table"><thead><tr><th>VEHICLE</th><th>OWNER</th><th>SLOT</th><th>ENTRY TIME</th><th>STATUS</th><th>ACTION</th></tr></thead><tbody>
-    ${rows.map((s) => `<tr><td><b>${escapeHtml(s.vehicle)}</b></td><td>${escapeHtml(s.owner)}</td><td>${escapeHtml(s.slot)}${s.booking_id ? ` <small class="muted">(#BK-${s.booking_id})</small>` : ""}</td><td>${new Date(s.entry_time).toLocaleString()}</td><td><span class="pill ${s.status === "active" ? "green" : "red"}">${escapeHtml(s.status)}</span></td><td class="table-actions">${s.status === "active" ? `<button onclick="checkout(${s.id})">Check out</button>` : `${money(s.amount)}`}</td></tr>`).join("") || '<tr><td colspan="6" class="empty">No parking sessions yet.</td></tr>'}
-  </tbody></table></div></section>`;
+function openSlotModal() {
+  openModal("Add parking slot", [
+    { name: "code", label: "Slot code", placeholder: "e.g. A10 or B1" },
+    { name: "zone", label: "Parking zone", value: "Block A" },
+    { name: "slot_type", label: "Slot type", options: ["car", "bike", "suv"].map((x) => ({ value: x, label: x.toUpperCase() })) },
+  ], async (d) => {
+    await request("/slots", { method: "POST", body: JSON.stringify(d) });
+    return "Parking slot added.";
+  });
 }
 
 // ---------------------------------------------------------------------------
-// Users & Roles Management (Admin Only)
+// Users & Roles (Admin Only)
 // ---------------------------------------------------------------------------
 
 async function renderUsers(root) {
@@ -586,15 +619,15 @@ async function renderUsers(root) {
   root.innerHTML = `
   <div class="stats">
     ${stat("◯", countByRole("CUSTOMER"), "Customers", "Public vehicle owners", "#e9f3ff", "#2688e8")}
-    ${stat("⇄", countByRole("ATTENDANT"), "Attendants", "Check-in / check-out staff", "#e7f9ef", "#1db477")}
-    ${stat("₹", countByRole("MANAGER"), "Managers", "Payment verification leads", "#fff7e6", "#d97706")}
+    ${stat("⇄", countByRole("ATTENDANT"), "Attendants", "Walk-in & check-out staff", "#e7f9ef", "#1db477")}
+    ${stat("▦", countByRole("MANAGER"), "Managers", "Operations & payment oversight", "#fff7e6", "#d97706")}
     ${stat("✦", countByRole("ADMIN"), "Admins", "Full system control", "#f0eaff", "#8055e8")}
   </div>
   <section class="panel">
     <div class="panel-head"><h3>All user accounts (${users.length})</h3><button class="primary-btn" onclick="openAddUserModal()">＋ Add user</button></div>
     <div class="table-wrap"><table class="data-table"><thead><tr><th>NAME</th><th>EMAIL</th><th>PHONE</th><th>ROLE</th><th>ACTIONS</th></tr></thead><tbody>
       ${users.map((u) => {
-        const pill = u.role === "ADMIN" ? "blue" : u.role === "MANAGER" ? "amber" : u.role === "ATTENDANT" ? "green" : "green";
+        const pill = u.role === "ADMIN" ? "blue" : u.role === "MANAGER" ? "amber" : "green";
         const isSelf = u.id === currentUser?.id;
         return `<tr>
           <td><b>${escapeHtml(u.full_name)}</b>${isSelf ? ' <small class="muted">(You)</small>' : ""}</td>
@@ -649,7 +682,7 @@ async function renderPricing(root) {
   const rates = await request("/pricing");
   root.innerHTML = `
   <section class="panel">
-    <div class="panel-head"><h3>Hourly parking rates</h3><span class="muted">Used for pay-first bookings & walk-in checkouts</span></div>
+    <div class="panel-head"><h3>Hourly parking rates</h3><span class="muted">Used for customer bookings & walk-in check-ins</span></div>
     <div class="table-wrap"><table class="data-table"><thead><tr><th>TYPE</th><th>LABEL</th><th>HOURLY RATE</th><th>ACTION</th></tr></thead><tbody>
       ${rates.map((r) => `<tr><td><b>${escapeHtml(r.vehicle_type.toUpperCase())}</b></td><td>${escapeHtml(r.label)}</td><td><b>${money(r.hourly_rate)}</b> / hr</td><td class="table-actions"><button onclick="openEditRateModal('${escapeHtml(r.vehicle_type)}', '${escapeHtml(r.label)}', ${r.hourly_rate})">Edit rate</button></td></tr>`).join("")}
     </tbody></table></div>
@@ -670,53 +703,64 @@ function openEditRateModal(vehicleType, label, currentRate) {
 }
 
 // ---------------------------------------------------------------------------
-// Reports & Analytics (Manager & Admin)
+// Reports & Analytics (Admin Only)
 // ---------------------------------------------------------------------------
 
 async function renderReports(root) {
-  const [d, s, pay] = await Promise.all([
-    request("/dashboard"),
-    request("/sessions"),
-    request("/payments"),
-  ]);
-  const completed = s.filter((x) => x.status === "completed");
-  const sessionRev = completed.reduce((a, x) => a + Number(x.amount || 0), 0);
-  const bookingRev = Number(pay.summary?.verified_revenue || 0);
-
-  let adminBreakdown = "";
-  if (isAdmin()) {
-    try {
-      const rep = await request("/admin/reports/payments");
-      const methods = Object.entries(rep.revenue_by_method || {});
-      adminBreakdown = `<section class="panel" style="margin-bottom:16px">
-        <div class="panel-head"><h3>Payment method breakdown</h3><button class="secondary-btn" onclick="downloadPaymentsCSV()">Export Payments CSV</button></div>
-        <div class="stats" style="margin-bottom:0">
-          ${methods.length
-            ? methods.map(([m, amt]) => stat("₹", money(amt), m, "Verified booking payments", "#f0eaff", "#8055e8")).join("")
-            : '<div class="muted" style="grid-column:1/-1;padding:12px 0">No verified payments recorded yet.</div>'}
-        </div>
-      </section>`;
-    } catch {}
-  }
+  const rep = await request("/admin/reports/payments");
+  const methods = Object.entries(rep.revenue_by_method || {});
+  const counts = rep.counts || {};
 
   root.innerHTML = `
   <div class="stats">
-    ${stat("₹", money(sessionRev + bookingRev), "Total revenue", "Verified bookings + walk-in checkouts", "#fff2e5", "#e89a32")}
-    ${stat("✓", money(bookingRev), "Verified booking revenue", `${pay.summary?.verified_count || 0} paid booking(s)`, "#e7f9ef", "#1db477")}
-    ${stat("⇄", money(sessionRev), "Walk-in / overstay revenue", `${completed.length} completed session(s)`, "#e9f3ff", "#2688e8")}
-    ${stat("!", pay.summary?.pending_count || 0, "Pending verification", "Awaiting review", "#fff7e6", "#d97706")}
+    ${stat("₹", money(rep.total_revenue || 0), "Total revenue", "Pre-booked + walk-in payments", "#fff2e5", "#e89a32")}
+    ${stat("◯", money(rep.pre_booked_revenue || 0), "Pre-booked revenue", "Online customer bookings", "#f0eaff", "#8055e8")}
+    ${stat("↘", money(rep.walk_in_revenue || 0), "Walk-in revenue", "Attendant check-ins", "#e7f9ef", "#1db477")}
+    ${stat("▦", counts.total_bookings || 0, "Total transactions", `${counts.checked_in || 0} active · ${counts.completed || 0} completed`, "#e9f3ff", "#2688e8")}
   </div>
-  ${adminBreakdown}
+  <section class="panel" style="margin-bottom:16px">
+    <div class="panel-head"><h3>Revenue by payment mode</h3><button class="secondary-btn" onclick="downloadPaymentsCSV()">Export Payments CSV</button></div>
+    <div class="stats" style="margin-bottom:0">
+      ${methods.length
+        ? methods.map(([m, amt]) => stat("₹", money(amt), m, "Collected payments", "#f0eaff", "#8055e8")).join("")
+        : '<div class="muted" style="grid-column:1/-1;padding:12px 0">No payments recorded yet.</div>'}
+    </div>
+  </section>
   <section class="panel">
-    <div class="panel-head"><h3>Session report</h3><button class="secondary-btn" onclick="downloadCSV()">Export Sessions CSV</button></div>
-    <div class="table-wrap"><table class="data-table"><thead><tr><th>VEHICLE</th><th>SLOT</th><th>ENTRY</th><th>EXIT</th><th>AMOUNT DUE</th><th>STATUS</th></tr></thead><tbody>
-      ${s.map((x) => `<tr><td>${escapeHtml(x.vehicle)}</td><td>${escapeHtml(x.slot)}</td><td>${new Date(x.entry_time).toLocaleString()}</td><td>${x.exit_time ? new Date(x.exit_time).toLocaleString() : "—"}</td><td>${money(x.amount)}</td><td>${escapeHtml(x.status)}</td></tr>`).join("") || '<tr><td colspan="6" class="empty">No data available.</td></tr>'}
-    </tbody></table></div>
+    <div class="panel-head"><h3>All booking & payment transactions</h3></div>
+    <div class="table-wrap"><table class="data-table">
+      <thead><tr><th>ID</th><th>CUSTOMER</th><th>VEHICLE</th><th>TYPE</th><th>SLOT</th><th>AMOUNT</th><th>MODE</th><th>STATUS</th></tr></thead>
+      <tbody>
+        ${(rep.transactions || []).map((b) => `<tr>
+          <td><b>#BK-${b.id}</b></td>
+          <td>${escapeHtml(b.customer_name)}<br><small class="muted">${escapeHtml(b.customer_phone || "—")}</small></td>
+          <td><b>${escapeHtml(b.vehicle_number)}</b></td>
+          <td>${b.booking_type === "walk_in" ? "Walk-in" : "Pre-booked"}</td>
+          <td>${escapeHtml(b.slot_code)}</td>
+          <td><b>${money(b.amount)}</b></td>
+          <td>${escapeHtml((b.payment_method || "upi").toUpperCase())}</td>
+          <td>${badgeHtml(b.status)}</td>
+        </tr>`).join("") || '<tr><td colspan="8" class="empty">No transactions yet.</td></tr>'}
+      </tbody>
+    </table></div>
   </section>`;
 }
 
+function downloadPaymentsCSV() {
+  request("/admin/reports/payments").then((data) => {
+    const rows = data.transactions || [];
+    const cols = ["id", "customer_name", "customer_phone", "vehicle_number", "booking_type", "slot_code", "amount", "payment_method", "status", "start_time", "end_time"];
+    const csv = [cols.join(","), ...rows.map((r) => cols.map((k) => JSON.stringify(r[k] ?? "")).join(","))].join("\n");
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(new Blob([csv], { type: "text/csv" }));
+    a.download = "parkwise-payments.csv";
+    a.click();
+    URL.revokeObjectURL(a.href);
+  }).catch((e) => toast(e.message));
+}
+
 // ---------------------------------------------------------------------------
-// Modals & Shared Actions
+// Modal & Shell Init
 // ---------------------------------------------------------------------------
 
 function openModal(title, fields, onSave, submitLabel = "Save details", onDelete = null) {
@@ -729,7 +773,6 @@ function openModal(title, fields, onSave, submitLabel = "Save details", onDelete
         : `<input name="${f.name}" type="${f.type || "text"}" placeholder="${escapeHtml(f.placeholder || "")}" ${f.required === false ? "" : "required"} ${f.pattern ? `pattern="${f.pattern}"` : ""} ${f.minlength ? `minlength="${f.minlength}"` : ""} ${f.maxlength ? `maxlength="${f.maxlength}"` : ""} ${f.title ? `title="${escapeHtml(f.title)}"` : ""} ${f.inputmode ? `inputmode="${f.inputmode}"` : ""} ${f.type === "number" ? 'step="0.01" min="0.01"' : ""} ${f.value !== undefined && f.value !== null ? `value="${escapeHtml(f.value)}"` : ""}>`}
     </div>`).join("");
 
-  // Optional delete button in modal footer
   const existingDel = $("#modalDeleteBtn");
   if (existingDel) existingDel.remove();
   if (onDelete) {
@@ -760,135 +803,8 @@ function openModal(title, fields, onSave, submitLabel = "Save details", onDelete
   };
 }
 
-function openVehicleModal(v = null) {
-  openModal(v ? "Edit vehicle" : "Add vehicle", [
-    { name: "registration_number", label: "Registration number", value: v?.registration_number, placeholder: "e.g. DL10AB1234", pattern: "(?=.*[A-Za-z])(?=.*[0-9])[A-Za-z0-9 -]{6,20}", minlength: 6, maxlength: 20, title: "Use 6–20 letters and digits, including at least one letter and one number." },
-    { name: "owner_name", label: "Owner name", value: v?.owner_name, pattern: "[A-Za-z][A-Za-z .'-]{1,99}", minlength: 2, maxlength: 100 },
-    { name: "phone", label: "Phone number", value: v?.phone, required: false, placeholder: "10-digit mobile number", pattern: "[6-9][0-9]{9}", minlength: 10, maxlength: 10, inputmode: "numeric" },
-    { name: "vehicle_type", label: "Vehicle type", value: v?.vehicle_type || "car", options: ["car", "bike", "suv", "other"].map((x) => ({ value: x, label: x.toUpperCase() })) },
-  ], async (d) => {
-    await request(v ? `/vehicles/${v.id}` : "/vehicles", { method: v ? "PATCH" : "POST", body: JSON.stringify(d) });
-    return v ? "Vehicle updated." : "Vehicle registered.";
-  });
-}
-
-async function editVehicle(id) {
-  const v = (await request("/vehicles")).find((x) => x.id === id);
-  if (v) openVehicleModal(v);
-}
-
-async function removeVehicle(id) {
-  if (!confirm("Delete this vehicle record?")) return;
-  try { await request("/vehicles/" + id, { method: "DELETE" }); toast("Vehicle deleted."); renderPage(); } catch (e) { toast(e.message); }
-}
-
-function openSlotModal() {
-  openModal("Add parking slot", [
-    { name: "code", label: "Slot code", placeholder: "e.g. A21" },
-    { name: "zone", label: "Parking zone", value: "Block A" },
-    { name: "slot_type", label: "Slot type", options: ["car", "bike", "suv"].map((x) => ({ value: x, label: x.toUpperCase() })) },
-  ], async (d) => {
-    await request("/slots", { method: "POST", body: JSON.stringify(d) });
-    return "Parking slot added.";
-  });
-}
-
-async function openCheckIn() {
-  try {
-    const slots = await request("/slots");
-    slotsCache = slots;
-    const selectable = slots.filter((s) => s.status === "available" || s.status === "reserved");
-    if (!selectable.length) {
-      toast("No available or reserved slots for check-in.");
-      return;
-    }
-    openModal("Check in vehicle", [
-      { name: "vehicle_number", label: "Vehicle registration", placeholder: "DL10AB1234" },
-      { name: "slot_code", label: "Select slot", options: selectable.map((s) => ({ value: s.code, label: `${s.code} · ${s.zone} (${s.status})` })) },
-    ], async (d) => {
-      const res = await request("/check-in?" + new URLSearchParams(d), { method: "POST" });
-      return res.message || "Vehicle checked in.";
-    }, "Check In");
-  } catch (e) { toast(e.message); }
-}
-
-async function checkout(id) {
-  if (!confirm("Confirm vehicle checkout?")) return;
-  try {
-    const r = await request("/check-out/" + id, { method: "POST" });
-    const extra = r.prepaid_amount > 0 ? ` (prepaid ${money(r.prepaid_amount)}, due ${money(r.amount)})` : ` · ${money(r.amount)}`;
-    toast(`Checkout complete${extra}`);
-    renderPage();
-  } catch (e) { toast(e.message); }
-}
-
-async function openBookingModal() {
-  try {
-    const slots = await request("/slots");
-    const now = new Date();
-    const startDefault = new Date(now.getTime() - now.getTimezoneOffset() * 60000).toISOString().slice(0, 16);
-    const endDefault = new Date(now.getTime() + 2 * 3600000 - now.getTimezoneOffset() * 60000).toISOString().slice(0, 16);
-    openModal("Create parking booking", [
-      { name: "vehicle_number", label: "Vehicle number", placeholder: "DL10AB1234" },
-      { name: "customer_name", label: "Customer name", placeholder: "Full name" },
-      { name: "customer_phone", label: "Customer phone", required: false, placeholder: "10-digit mobile", pattern: "[6-9][0-9]{9}", maxlength: 10 },
-      { name: "slot_id", label: "Parking slot", options: slots.map((s) => ({ value: s.id, label: `${s.code} (${s.status})` })) },
-      { name: "start_time", label: "Start time", type: "datetime-local", value: startDefault },
-      { name: "end_time", label: "End time", type: "datetime-local", value: endDefault },
-      { name: "payment_method", label: "Payment method", options: ["upi", "card", "netbanking", "wallet"].map((m) => ({ value: m, label: m.toUpperCase() })) },
-      { name: "payment_reference", label: "Payment ref / Txn ID", required: false, placeholder: "Optional for desk" },
-      { name: "auto_confirm", label: "Payment verification", full: true, options: [{ value: "false", label: "Pending payment verification" }, { value: "true", label: "Verified now (confirm & lock slot)" }] },
-    ], async (d) => {
-      const res = await request("/bookings", {
-        method: "POST",
-        body: JSON.stringify({
-          vehicle_number: d.vehicle_number,
-          customer_name: d.customer_name,
-          customer_phone: d.customer_phone || "",
-          slot_id: Number(d.slot_id),
-          start_time: new Date(d.start_time).toISOString(),
-          end_time: new Date(d.end_time).toISOString(),
-          payment_method: d.payment_method,
-          payment_reference: d.payment_reference || "",
-          auto_confirm: d.auto_confirm === "true",
-        }),
-      });
-      return res.message || "Booking created.";
-    }, "Create Booking");
-  } catch (e) { toast(e.message); }
-}
-
-function downloadCSV() {
-  request("/sessions").then((rows) => {
-    const cols = ["vehicle", "owner", "slot", "booking_id", "entry_time", "exit_time", "amount", "status"];
-    const csv = [cols.join(","), ...rows.map((r) => cols.map((k) => JSON.stringify(r[k] ?? "")).join(","))].join("\n");
-    const a = document.createElement("a");
-    a.href = URL.createObjectURL(new Blob([csv], { type: "text/csv" }));
-    a.download = "parkwise-sessions.csv";
-    a.click();
-    URL.revokeObjectURL(a.href);
-  }).catch((e) => toast(e.message));
-}
-
-function downloadPaymentsCSV() {
-  request("/payments").then((data) => {
-    const rows = data.payments || [];
-    const cols = ["id", "customer_name", "customer_phone", "vehicle_number", "slot_code", "amount", "payment_method", "payment_reference", "payment_status", "status", "verified_by_name"];
-    const csv = [cols.join(","), ...rows.map((r) => cols.map((k) => JSON.stringify(r[k] ?? "")).join(","))].join("\n");
-    const a = document.createElement("a");
-    a.href = URL.createObjectURL(new Blob([csv], { type: "text/csv" }));
-    a.download = "parkwise-payments.csv";
-    a.click();
-    URL.revokeObjectURL(a.href);
-  }).catch((e) => toast(e.message));
-}
-
 $("#primaryAction").onclick = () => ({
-  dashboard: () => openVehicleModal(),
-  vehicles: () => openVehicleModal(),
   slots: () => openSlotModal(),
-  bookings: () => openBookingModal(),
-  sessions: () => openCheckIn(),
   users: () => openAddUserModal(),
 })[currentPage]?.();
 
@@ -949,8 +865,15 @@ async function init() {
     if ($("#adminName")) $("#adminName").textContent = me.full_name;
     if ($("#adminAvatar")) $("#adminAvatar").textContent = (me.full_name || "S").charAt(0).toUpperCase();
 
+    try {
+      const rates = await request("/pricing");
+      if (Array.isArray(rates)) {
+        rates.forEach((r) => { pricingRates[r.vehicle_type] = Number(r.hourly_rate); });
+      }
+    } catch {}
+
     applyRoleNav();
-    setPage("dashboard");
+    setPage(ROLE_DEFAULT_PAGE[me.role] || "dashboard");
   } catch (e) {
     $("#pageContent").innerHTML = `<div class="panel empty">Could not connect to the ParkWise API: ${escapeHtml(e.message)}<br><br><button class="primary-btn" onclick="init()">Try again</button></div>`;
     toast("API connection failed.");

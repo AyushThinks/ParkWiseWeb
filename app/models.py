@@ -116,10 +116,11 @@ class Booking(Base):
     vehicle_number: Mapped[str] = mapped_column(String(20), index=True)
     customer_name: Mapped[str] = mapped_column(String(100))
     customer_phone: Mapped[str] = mapped_column(String(20), default="")
+    booking_type: Mapped[str] = mapped_column(String(20), default="pre_booked")
     slot_id: Mapped[int] = mapped_column(ForeignKey("parking_slots.id"), index=True)
     start_time: Mapped[datetime] = mapped_column(DateTime)
     end_time: Mapped[datetime] = mapped_column(DateTime)
-    status: Mapped[str] = mapped_column(String(40), default=BOOKING_PAYMENT_PENDING)
+    status: Mapped[str] = mapped_column(String(40), default=BOOKING_CHECKED_IN)
     user_id: Mapped[int | None] = mapped_column(
         ForeignKey("users.id"), nullable=True, index=True
     )

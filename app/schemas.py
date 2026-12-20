@@ -6,7 +6,7 @@ from datetime import datetime
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
-REGISTRATION_PATTERN = re.compile(r"^(?=.*[A-Z])(?=.*\d)[A-Z0-9]{6,15}$")
+REGISTRATION_PATTERN = re.compile(r"^([A-Z]{2})(\d{1,2})([A-Z]{1,3})(\d{1,4})$")
 NAME_PATTERN = re.compile(r"^[A-Za-z][A-Za-z .'-]{1,99}$")
 SLOT_PATTERN = re.compile(r"^[A-Z]{1,4}-?\d{1,4}$")
 PHONE_PATTERN = re.compile(r"^[6-9]\d{9}$")
@@ -14,20 +14,20 @@ EMAIL_PATTERN = re.compile(r"^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$")
 SPECIAL_CHAR_PATTERN = re.compile(r"[^A-Za-z0-9\s]")
 
 ROLE_PATTERN = r"^(CUSTOMER|ATTENDANT|MANAGER|ADMIN)$"
-PAYMENT_METHOD_PATTERN = r"^(upi|card|netbanking|wallet)$"
+PAYMENT_METHOD_PATTERN = r"^(upi|card|netbanking|wallet|cash)$"
 SLOT_TYPE_PATTERN = r"^(car|bike|suv)$"
 SLOT_STATUS_PATTERN = r"^(available|occupied|maintenance)$"
 
 
 def clean_registration(value: str) -> str:
-    """Normalize and validate a vehicle registration string."""
-    normalized = re.sub(r"[\s-]", "", value).upper()
-    if not REGISTRATION_PATTERN.fullmatch(normalized):
+    """Normalize and validate an Indian vehicle registration number (e.g. DL 01 AB 1234)."""
+    compact = re.sub(r"[\s-]", "", value).upper()
+    match = REGISTRATION_PATTERN.fullmatch(compact)
+    if not match:
         raise ValueError(
-            "Enter a valid registration containing letters and digits, "
-            "for example DL10AB1234."
+            "Enter a valid vehicle number in standard format, e.g. DL 01 AB 1234."
         )
-    return normalized
+    return f"{match.group(1)} {match.group(2)} {match.group(3)} {match.group(4)}"
 
 
 def validate_name(value: str, label: str = "Name") -> str:
@@ -245,7 +245,7 @@ class BookingCreate(BaseModel):
 
 
 class CustomerBookingCreate(BaseModel):
-    """Schema for a customer submitting a pay-first booking."""
+    """Schema for a customer submitting a direct instant-confirm booking."""
 
     vehicle_number: str
     slot_id: int
@@ -253,7 +253,6 @@ class CustomerBookingCreate(BaseModel):
     end_time: datetime
     customer_phone: str = ""
     payment_method: str = Field(default="upi", pattern=PAYMENT_METHOD_PATTERN)
-    payment_reference: str = Field(min_length=4, max_length=80)
 
     @field_validator("vehicle_number")
     @classmethod
@@ -265,13 +264,35 @@ class CustomerBookingCreate(BaseModel):
     def check_phone(cls, value: str) -> str:
         return validate_phone(value)
 
-    @field_validator("payment_reference")
+    @field_validator("end_time")
     @classmethod
-    def check_payment_ref(cls, value: str) -> str:
-        cleaned = value.strip()
-        if len(cleaned) < 4:
-            raise ValueError("Enter a valid payment transaction reference (at least 4 characters).")
-        return cleaned
+    def check_time_range(cls, value: datetime, info):
+        start_time = info.data.get("start_time")
+        if start_time and value <= start_time:
+            raise ValueError("End time must be later than start time.")
+        return value
+
+
+class WalkInCheckInCreate(BaseModel):
+    """Schema for Attendant walk-in check-in + payment."""
+
+    vehicle_number: str
+    customer_phone: str
+    slot_id: int
+    start_time: datetime
+    end_time: datetime
+    amount: float = Field(gt=0, le=100000)
+    payment_method: str = Field(default="cash", pattern=PAYMENT_METHOD_PATTERN)
+
+    @field_validator("vehicle_number")
+    @classmethod
+    def check_vehicle_number(cls, value: str) -> str:
+        return clean_registration(value)
+
+    @field_validator("customer_phone")
+    @classmethod
+    def check_phone(cls, value: str) -> str:
+        return validate_phone(value, required=True)
 
     @field_validator("end_time")
     @classmethod
