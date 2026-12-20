@@ -54,7 +54,11 @@ def _ensure_column(conn, inspector, table_name: str, col_name: str, sql_type: st
     """Add a column to an existing table if it does not already exist."""
     existing_cols = {c["name"] for c in inspector.get_columns(table_name)}
     if col_name not in existing_cols:
-        conn.execute(text(f"ALTER TABLE {table_name} ADD COLUMN {col_name} {sql_type}"))
+        if engine.dialect.name == "postgresql":
+            stmt = f"ALTER TABLE {table_name} ADD COLUMN IF NOT EXISTS {col_name} {sql_type}"
+        else:
+            stmt = f"ALTER TABLE {table_name} ADD COLUMN {col_name} {sql_type}"
+        conn.execute(text(stmt))
         conn.commit()
 
 
@@ -78,6 +82,7 @@ def ensure_default_pricing():
 
 def run_migrations():
     """Ensure newly added columns exist in older database files without data loss."""
+    dt_type = "TIMESTAMP" if engine.dialect.name == "postgresql" else "DATETIME"
     try:
         with engine.connect() as conn:
             inspector = inspect(conn)
@@ -99,13 +104,13 @@ def run_migrations():
                 )
                 _ensure_column(conn, inspector, "bookings", "payment_method", "VARCHAR(30) DEFAULT 'upi'")
                 _ensure_column(conn, inspector, "bookings", "payment_reference", "VARCHAR(80) DEFAULT ''")
-                _ensure_column(conn, inspector, "bookings", "paid_at", "DATETIME")
+                _ensure_column(conn, inspector, "bookings", "paid_at", dt_type)
                 _ensure_column(conn, inspector, "bookings", "verified_by_id", "INTEGER")
-                _ensure_column(conn, inspector, "bookings", "verified_at", "DATETIME")
+                _ensure_column(conn, inspector, "bookings", "verified_at", dt_type)
                 _ensure_column(conn, inspector, "bookings", "rejection_reason", "VARCHAR(255) DEFAULT ''")
-                _ensure_column(conn, inspector, "bookings", "checked_in_at", "DATETIME")
-                _ensure_column(conn, inspector, "bookings", "checked_out_at", "DATETIME")
-                _ensure_column(conn, inspector, "bookings", "created_at", "DATETIME")
+                _ensure_column(conn, inspector, "bookings", "checked_in_at", dt_type)
+                _ensure_column(conn, inspector, "bookings", "checked_out_at", dt_type)
+                _ensure_column(conn, inspector, "bookings", "created_at", dt_type)
 
             if "parking_sessions" in tables:
                 _ensure_column(conn, inspector, "parking_sessions", "booking_id", "INTEGER")
